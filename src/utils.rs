@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::path::Path;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -41,16 +40,14 @@ pub fn deduplicate_str(s: &str) -> String {
     s.chars().filter(|c| seen.insert(*c)).collect()
 }
 
-/// Encode a file as base64 string
-pub fn base64_binary(path: &Path) -> std::io::Result<String> {
-    let data = std::fs::read(path)?;
-    Ok(STANDARD.encode(&data))
+/// Encode bytes as a standard base64 string
+pub fn base64(data: &[u8]) -> String {
+    STANDARD.encode(data)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
     #[test]
     fn test_whitespace_detected() {
@@ -112,20 +109,8 @@ mod tests {
     }
 
     #[test]
-    fn test_base64_binary() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("test.bin");
-        let mut f = std::fs::File::create(&path).unwrap();
-        f.write_all(b"hello world").unwrap();
-        drop(f);
-
-        let b64 = base64_binary(&path).unwrap();
-        assert_eq!(b64, "aGVsbG8gd29ybGQ=");
-    }
-
-    #[test]
-    fn test_base64_binary_nonexistent() {
-        let result = base64_binary(Path::new("/nonexistent/file.bin"));
-        assert!(result.is_err());
+    fn test_base64() {
+        assert_eq!(base64(b"hello world"), "aGVsbG8gd29ybGQ=");
+        assert_eq!(base64(b""), "");
     }
 }
