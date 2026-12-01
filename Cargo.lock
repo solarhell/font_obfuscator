@@ -224,11 +224,9 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64",
- "font-types",
  "http-body-util",
  "kurbo",
  "rand",
- "read-fonts",
  "serde",
  "serde_json",
  "skrifa",

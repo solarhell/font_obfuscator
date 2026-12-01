@@ -65,3 +65,41 @@ jobs:
 
       - name: Audit dependencies
         run: cargo audit
+
+  ots:
+    # Generated fonts must pass OTS, the font sanitizer Chrome and Firefox
+    # run before using a web font.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+
+      - name: Install OTS
+        run: pip install opentype-sanitizer
+
+      - name: Generate sample fonts
+        run: cargo test --release --locked write_ots_samples -- --ignored
+        env:
+          OTS_SAMPLES_DIR: ${{ runner.temp }}/ots-samples
+
+      - name: Sanitize with OTS
+        run: |
+          status=0
+          for f in "$RUNNER_TEMP"/ots-samples/*; do
+            if python -m ots "$f" > /dev/null; then
+              echo "ok   $(basename "$f")"
+            else
+              echo "::error::OTS rejected $(basename "$f")"
+              status=1
+            fi
+          done
+          ls "$RUNNER_TEMP"/ots-samples/* > /dev/null
+          exit $status

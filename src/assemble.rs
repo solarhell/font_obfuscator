@@ -12,9 +12,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use read_fonts::tables::glyf::Glyph as ReadGlyph;
-use read_fonts::types::{GlyphId, Tag, Version16Dot16};
-use read_fonts::{FontRef, TableProvider};
+use skrifa::raw::tables::glyf::Glyph as ReadGlyph;
+use skrifa::raw::types::{GlyphId, Tag, Version16Dot16};
+use skrifa::raw::{FontRef, TableProvider};
 use write_fonts::FontBuilder;
 use write_fonts::from_obj::ToOwnedTable;
 use write_fonts::tables::cmap::Cmap;
@@ -326,7 +326,7 @@ fn name_records(config: &FontConfig) -> impl Iterator<Item = NameRecord> + '_ {
 /// Raw access to the source `glyf` data.
 struct SourceGlyphs<'a> {
     glyf: &'a [u8],
-    loca: read_fonts::tables::loca::Loca<'a>,
+    loca: skrifa::raw::tables::loca::Loca<'a>,
 }
 
 impl<'a> SourceGlyphs<'a> {
@@ -370,8 +370,8 @@ pub fn composites_referencing(
     fn visit(
         gid: GlyphId,
         targets: &HashSet<GlyphId>,
-        glyf: &read_fonts::tables::glyf::Glyf,
-        loca: &read_fonts::tables::loca::Loca,
+        glyf: &skrifa::raw::tables::glyf::Glyf,
+        loca: &skrifa::raw::tables::loca::Loca,
         memo: &mut HashMap<GlyphId, bool>,
         depth: u8,
     ) -> bool {
@@ -465,6 +465,8 @@ pub fn build_full(
     let mut maxp: Maxp = src.maxp().map_err(read_err)?.to_owned_table();
     maxp.max_points = maxp.max_points.map(|v| v.max(to_u16(max_points)));
     maxp.max_contours = maxp.max_contours.map(|v| v.max(to_u16(max_contours)));
+    // maxZones must be 1 or 2; some fonts (e.g. KaiGen Gothic) ship 0.
+    maxp.max_zones = maxp.max_zones.map(|v| v.clamp(1, 2));
 
     let mut builder = FontBuilder::new();
     builder.add_raw(Tag::new(b"glyf"), glyf);

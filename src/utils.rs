@@ -1,8 +1,5 @@
 use std::collections::HashSet;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
-
 /// Check if string contains whitespace
 pub fn str_has_whitespace(s: &str) -> bool {
     s.contains(' ')
@@ -38,11 +35,6 @@ pub fn str_has_emoji(s: &str) -> bool {
 pub fn deduplicate_str(s: &str) -> String {
     let mut seen = HashSet::new();
     s.chars().filter(|c| seen.insert(*c)).collect()
-}
-
-/// Encode bytes as a standard base64 string
-pub fn base64(data: &[u8]) -> String {
-    STANDARD.encode(data)
 }
 
 #[cfg(test)]
@@ -106,11 +98,5 @@ mod tests {
     #[test]
     fn test_deduplicate_empty() {
         assert_eq!(deduplicate_str(""), "");
-    }
-
-    #[test]
-    fn test_base64() {
-        assert_eq!(base64(b"hello world"), "aGVsbG8gd29ybGQ=");
-        assert_eq!(base64(b""), "");
     }
 }
