@@ -9,12 +9,22 @@ pub struct EncryptRequest {
     /// When true, keep all characters from the original font, only swap specified pairs.
     #[serde(default)]
     pub keep_all: bool,
+    /// Randomize outlines and font metadata against glyph fingerprinting.
+    #[serde(default = "default_true")]
+    pub harden: bool,
 }
 
 #[derive(Deserialize)]
 pub struct EncryptPlusRequest {
     pub plaintext: String,
     pub only_ttf: bool,
+    /// Randomize outlines and font metadata against glyph fingerprinting.
+    #[serde(default = "default_true")]
+    pub harden: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Serialize)]

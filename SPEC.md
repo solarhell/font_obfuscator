@@ -12,7 +12,10 @@ font-obfuscator-rs/
 ├── src/
 │   ├── main.rs          # 入口 + axum Web 服务
 │   ├── config.rs        # 配置（环境变量 / 默认值）
-│   ├── core.rs          # 核心混淆逻辑：obfuscate + obfuscate_plus
+│   ├── core.rs          # 入口：obfuscate / obfuscate_plus / obfuscate_full，校验与输出编码
+│   ├── outline.rs       # skrifa 读取轮廓（展开组合字形）→ glyf 简单字形
+│   ├── harden.rs        # 防指纹加固：拆段、换起点、打乱、微仿射、点抖动
+│   ├── assemble.rs      # 字体组装：子集字体 / 全量字体（按字节复制、gvar/vmtx 重建）
 │   ├── utils.rs         # 工具函数（校验、去重、base64）
 │   └── model.rs         # API 请求/响应结构体
 ├── base-font/           # -> ../base-font 符号链接
@@ -50,7 +53,7 @@ font-obfuscator-rs/
 
 ### 待办
 - [ ] Dockerfile（多阶段构建）
-- [ ] 集成测试（cargo test）
+- [x] 集成测试（cargo test，含 HTTP 层与输出字体结构/轮廓校验）
 
 ## 实际技术栈
 

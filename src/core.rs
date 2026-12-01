@@ -1,29 +1,28 @@
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+//! Obfuscation entry points: validation, glyph selection and output encoding.
 
+use std::collections::{HashMap, HashSet};
+
+use rand::Rng;
 use rand::seq::SliceRandom;
-use read_fonts::tables::cmap::Cmap;
-use read_fonts::tables::glyf::{Glyf, Glyph as ReadGlyph};
-use read_fonts::tables::loca::Loca;
+use read_fonts::tables::hmtx::Hmtx;
 use read_fonts::types::GlyphId;
 use read_fonts::{FontRef, TableProvider};
-use write_fonts::FontBuilder;
-use write_fonts::from_obj::ToOwnedTable;
-use write_fonts::tables::cmap::Cmap as WriteCmap;
-use write_fonts::tables::glyf::{
-    GlyfLocaBuilder, Glyph as WriteGlyph, SimpleGlyph as WriteSimpleGlyph,
-};
-use write_fonts::tables::head::Head as WriteHead;
-use write_fonts::tables::hhea::Hhea as WriteHhea;
-use write_fonts::tables::hmtx::{Hmtx as WriteHmtx, LongMetric};
-use write_fonts::tables::loca::LocaFormat;
-use write_fonts::tables::maxp::Maxp as WriteMaxp;
-use write_fonts::tables::name::Name as WriteName;
-use write_fonts::tables::os2::Os2 as WriteOs2;
-use write_fonts::tables::post::Post as WritePost;
+use skrifa::MetadataProvider;
+use skrifa::charmap::Charmap;
+use skrifa::outline::OutlineGlyphCollection;
 
+use crate::assemble::{self, GlyphSource, Identity, NewGlyph, OutlineGlyph, Replacement};
 use crate::config::FontConfig;
+use crate::harden::harden_path;
+use crate::outline::{glyph_bbox, glyph_path, to_simple_glyph};
 use crate::utils::{deduplicate_str, str_has_emoji, str_has_whitespace};
+
+/// First code point of the Unicode Private Use Area used by `obfuscate_plus`.
+const PUA_START: u32 = 0xE000;
+/// Last code point of the BMP Private Use Area.
+const PUA_END: u32 = 0xF8FF;
+/// Number of code points in the BMP Private Use Area (U+E000–U+F8FF).
+const PUA_SIZE: usize = (PUA_END - PUA_START + 1) as usize;
 
 #[derive(thiserror::Error, Debug)]
 pub enum ObfuscateError {
@@ -35,663 +34,383 @@ pub enum ObfuscateError {
     SameText,
     #[error("阴书的有效长度需与明文一致")]
     LengthMismatch,
-    #[error("字库缺少'{0}'这个字")]
+    #[error("字体中不存在字符: {0}")]
     MissingChar(char),
+    #[error("去重后的字符数超出上限({0})")]
+    TooManyChars(usize),
     #[error("字体读取错误: {0}")]
     FontRead(String),
     #[error("字形数量超出上限(65535)")]
     TooManyGlyphs,
+    #[error("暂不支持该字体的轮廓格式(仅支持 TrueType 二次曲线字体)")]
+    UnsupportedOutline,
     #[error("字体构建错误: {0}")]
     FontBuild(String),
-    #[error("IO错误: {0}")]
-    Io(#[from] std::io::Error),
 }
 
-/// Look up a Unicode codepoint in the cmap table, returning the `GlyphId`
-fn cmap_lookup(cmap: &Cmap, codepoint: u32) -> Option<GlyphId> {
-    cmap.encoding_records().iter().find_map(|record| {
-        let subtable = record.subtable(cmap.offset_data()).ok()?;
-        subtable.map_codepoint(codepoint)
-    })
+/// Per-request options.
+#[derive(Debug, Clone, Copy)]
+pub struct Options {
+    /// Skip WOFF2 encoding.
+    pub only_ttf: bool,
+    /// Randomize outlines and font identity (see [`crate::harden`]).
+    pub harden: bool,
+    /// Maximum number of distinct characters.
+    pub max_chars: usize,
 }
 
+/// Generated font binaries.
 #[derive(Debug)]
-pub struct ObfuscateResult {
-    pub files: HashMap<String, PathBuf>,
+pub struct FontFiles {
+    pub ttf: Vec<u8>,
+    pub woff2: Option<Vec<u8>>,
 }
 
+impl FontFiles {
+    fn encode(ttf: Vec<u8>, only_ttf: bool) -> Result<Self, ObfuscateError> {
+        let woff2 = if only_ttf {
+            None
+        } else {
+            // Without the optional glyf/loca transform the decoder only has to
+            // decompress the tables. With it, ttf2woff2 output is rejected by
+            // the WOFF2 decoder browsers use for some fonts (reconstructed
+            // glyf larger than the declared length, or composite glyphs).
+            Some(
+                ttf2woff2::encode_no_transform(&ttf, ttf2woff2::BrotliQuality::default())
+                    .map_err(|e| ObfuscateError::FontBuild(format!("woff2 encoding: {e}")))?,
+            )
+        };
+        Ok(Self { ttf, woff2 })
+    }
+
+    /// Format name → base64 data, as returned by the HTTP API.
+    pub fn base64(&self) -> HashMap<String, String> {
+        let mut out = HashMap::from([("ttf".to_string(), crate::utils::base64(&self.ttf))]);
+        if let Some(woff2) = &self.woff2 {
+            out.insert("woff2".into(), crate::utils::base64(woff2));
+        }
+        out
+    }
+}
+
+/// Result of [`obfuscate_plus`].
 #[derive(Debug)]
-pub struct ObfuscatePlusResult {
-    pub files: HashMap<String, PathBuf>,
+pub struct PlusOutput {
+    pub files: FontFiles,
+    /// Plain character → HTML entity (without the trailing `;`).
     pub html_entities: HashMap<String, String>,
 }
 
-/// Core obfuscation: remap plain glyphs to shadow Unicode codepoints
-pub fn obfuscate(
+/// Rejects text with spaces or emoji.
+fn check_text(text: &str) -> Result<(), ObfuscateError> {
+    if str_has_whitespace(text) {
+        return Err(ObfuscateError::HasWhitespace);
+    }
+    if str_has_emoji(text) {
+        return Err(ObfuscateError::HasEmoji);
+    }
+    Ok(())
+}
+
+fn check_count(chars: &[char], max: usize) -> Result<(), ObfuscateError> {
+    if chars.len() > max {
+        return Err(ObfuscateError::TooManyChars(max));
+    }
+    Ok(())
+}
+
+/// Validates a plain/shadow pair and returns their de-duplicated characters.
+fn validate_pair(
+    plain: &str,
+    shadow: &str,
+    max_chars: usize,
+) -> Result<(Vec<char>, Vec<char>), ObfuscateError> {
+    check_text(plain)?;
+    check_text(shadow)?;
+    let plain = deduplicate_str(plain);
+    let shadow = deduplicate_str(shadow);
+    if plain == shadow {
+        return Err(ObfuscateError::SameText);
+    }
+    let plain: Vec<char> = plain.chars().collect();
+    let shadow: Vec<char> = shadow.chars().collect();
+    if plain.len() != shadow.len() {
+        return Err(ObfuscateError::LengthMismatch);
+    }
+    check_count(&plain, max_chars)?;
+    Ok((plain, shadow))
+}
+
+/// The parsed base font.
+struct Source<'a> {
+    font: FontRef<'a>,
+    charmap: Charmap<'a>,
+    outlines: OutlineGlyphCollection<'a>,
+    hmtx: Hmtx<'a>,
+    units_per_em: u16,
+}
+
+impl<'a> Source<'a> {
+    fn new(data: &'a [u8]) -> Result<Self, ObfuscateError> {
+        let read = |e: read_fonts::ReadError| ObfuscateError::FontRead(e.to_string());
+        let font = FontRef::new(data).map_err(read)?;
+        Ok(Self {
+            charmap: font.charmap(),
+            outlines: font.outline_glyphs(),
+            hmtx: font.hmtx().map_err(read)?,
+            units_per_em: font.head().map_err(read)?.units_per_em(),
+            font,
+        })
+    }
+
+    fn gid(&self, c: char) -> Result<GlyphId, ObfuscateError> {
+        self.charmap.map(c).ok_or(ObfuscateError::MissingChar(c))
+    }
+
+    /// Looks up every character, failing on the first missing one.
+    fn gids(&self, chars: &[char]) -> Result<Vec<GlyphId>, ObfuscateError> {
+        chars.iter().map(|&c| self.gid(c)).collect()
+    }
+
+    fn advance(&self, gid: GlyphId) -> u16 {
+        self.hmtx.advance(gid).unwrap_or(0)
+    }
+
+    /// The outline of `gid` as a simple glyph, optionally hardened.
+    ///
+    /// The left side bearing keeps the source's offset from `xMin` (zero in
+    /// most fonts), so an unhardened glyph gets exactly the source value.
+    fn glyph<R: Rng + ?Sized>(
+        &self,
+        gid: GlyphId,
+        harden: bool,
+        rng: &mut R,
+    ) -> Result<OutlineGlyph, ObfuscateError> {
+        let path = glyph_path(&self.outlines, gid)?;
+        let original = to_simple_glyph(&path)?;
+        let source_lsb = self.hmtx.side_bearing(gid).unwrap_or(0);
+        let offset =
+            glyph_bbox(&original).map_or(0, |b| i32::from(source_lsb) - i32::from(b.x_min));
+        let glyph = if harden {
+            to_simple_glyph(&harden_path(&path, self.units_per_em, rng))?
+        } else {
+            original
+        };
+        let lsb = glyph_bbox(&glyph).map_or(source_lsb, |b| {
+            i16::try_from(i32::from(b.x_min) + offset).unwrap_or(b.x_min)
+        });
+        Ok(OutlineGlyph { glyph, lsb })
+    }
+}
+
+/// Builds a subset font where each `(code point, source glyph)` entry maps the
+/// code point to a copy of the source glyph.
+fn subset_font<R: Rng + ?Sized>(
+    src: &Source,
+    mut entries: Vec<(char, GlyphId)>,
+    config: &FontConfig,
+    harden: bool,
+    rng: &mut R,
+) -> Result<Vec<u8>, ObfuscateError> {
+    if harden {
+        // Glyph order would otherwise follow the order of the plain text.
+        entries.shuffle(rng);
+    }
+    let mut glyphs = Vec::with_capacity(entries.len() + 1);
+    glyphs.push(NewGlyph {
+        outline: src.glyph(GlyphId::NOTDEF, false, rng)?,
+        advance: src.advance(GlyphId::NOTDEF),
+    });
+    let mut mappings = Vec::with_capacity(entries.len());
+    for (i, &(c, gid)) in entries.iter().enumerate() {
+        glyphs.push(NewGlyph {
+            outline: src.glyph(gid, harden, rng)?,
+            advance: src.advance(gid),
+        });
+        let new_gid = u32::try_from(i + 1).map_err(|_| ObfuscateError::TooManyGlyphs)?;
+        mappings.push((c, GlyphId::new(new_gid)));
+    }
+    let anonymous;
+    let names = if harden {
+        anonymous = FontConfig::anonymous(rng);
+        &anonymous
+    } else {
+        config
+    };
+    assemble::build_subset(
+        &src.font,
+        &glyphs,
+        &mappings,
+        &Identity {
+            names,
+            anonymize: harden,
+        },
+    )
+}
+
+/// Standard obfuscation: a font that contains only the shadow characters,
+/// each drawn with the glyph of the corresponding plain character.
+pub fn obfuscate<R: Rng + ?Sized>(
     plain_text: &str,
     shadow_text: &str,
     font_data: &[u8],
     font_config: &FontConfig,
-    output_dir: &Path,
-    filename: &str,
-    only_ttf: bool,
-) -> Result<ObfuscateResult, ObfuscateError> {
-    if str_has_whitespace(plain_text) || str_has_whitespace(shadow_text) {
-        return Err(ObfuscateError::HasWhitespace);
-    }
-    if str_has_emoji(plain_text) || str_has_emoji(shadow_text) {
-        return Err(ObfuscateError::HasEmoji);
-    }
-
-    let plain_text = deduplicate_str(plain_text);
-    let shadow_text = deduplicate_str(shadow_text);
-
-    if plain_text == shadow_text {
-        return Err(ObfuscateError::SameText);
-    }
-
-    let plain_chars: Vec<char> = plain_text.chars().collect();
-    let shadow_chars: Vec<char> = shadow_text.chars().collect();
-
-    if plain_chars.len() != shadow_chars.len() {
-        return Err(ObfuscateError::LengthMismatch);
-    }
-
-    let font = FontRef::new(font_data).map_err(|e| ObfuscateError::FontRead(e.to_string()))?;
-    let cmap_table = font
-        .cmap()
-        .map_err(|e| ObfuscateError::FontRead(e.to_string()))?;
-    let head = font
-        .head()
-        .map_err(|e| ObfuscateError::FontRead(e.to_string()))?;
-    let hhea = font
-        .hhea()
-        .map_err(|e| ObfuscateError::FontRead(e.to_string()))?;
-    let hmtx = font
-        .hmtx()
-        .map_err(|e| ObfuscateError::FontRead(e.to_string()))?;
-    let loca = font
-        .loca(if head.index_to_loc_format() == 1 {
-            Some(true)
-        } else {
-            Some(false)
-        })
-        .map_err(|e| ObfuscateError::FontRead(e.to_string()))?;
-    let glyf_table = font
-        .glyf()
-        .map_err(|e| ObfuscateError::FontRead(e.to_string()))?;
-
-    // Verify all chars exist in cmap
-    for &c in &plain_chars {
-        if cmap_lookup(&cmap_table, c as u32).is_none() {
-            return Err(ObfuscateError::MissingChar(c));
-        }
-    }
-    for &c in &shadow_chars {
-        if cmap_lookup(&cmap_table, c as u32).is_none() {
-            return Err(ObfuscateError::MissingChar(c));
-        }
-    }
-
-    // Build glyph data: .notdef + mapped glyphs
-    let mut glyph_entries: Vec<(Option<WriteGlyph>, u16, i16)> = Vec::new();
-    let mut cmap_mappings: Vec<(char, GlyphId)> = Vec::new();
-
-    // .notdef glyph (glyph index 0)
-    let notdef_id = GlyphId::new(0);
-    let notdef_glyph = read_glyph_from_table(&glyf_table, &loca, notdef_id);
-    let (notdef_aw, notdef_lsb) = read_hmtx_entry(&hmtx, notdef_id, hhea.number_of_h_metrics());
-    glyph_entries.push((notdef_glyph, notdef_aw, notdef_lsb));
-
-    for (i, (&plain_c, &shadow_c)) in plain_chars.iter().zip(shadow_chars.iter()).enumerate() {
-        let plain_gid = cmap_lookup(&cmap_table, plain_c as u32).unwrap();
-        let glyph = read_glyph_from_table(&glyf_table, &loca, plain_gid);
-        let (aw, lsb) = read_hmtx_entry(&hmtx, plain_gid, hhea.number_of_h_metrics());
-        glyph_entries.push((glyph, aw, lsb));
-        cmap_mappings.push((shadow_c, GlyphId::new(u32::try_from(i).unwrap() + 1)));
-    }
-
-    let ttf_bytes = build_font(
-        &glyph_entries,
-        &cmap_mappings,
-        head.units_per_em(),
-        hhea.ascender().to_i16(),
-        hhea.descender().to_i16(),
-        font_config,
-    )?;
-
-    std::fs::create_dir_all(output_dir)?;
-    let ttf_path = output_dir.join(format!("{filename}.ttf"));
-    std::fs::write(&ttf_path, &ttf_bytes)?;
-
-    let mut files = HashMap::new();
-    files.insert("ttf".into(), ttf_path);
-
-    if !only_ttf {
-        let woff2_path = output_dir.join(format!("{filename}.woff2"));
-        convert_ttf_to_woff2(&ttf_bytes, &woff2_path)?;
-        files.insert("woff2".into(), woff2_path);
-    }
-
-    Ok(ObfuscateResult { files })
+    options: &Options,
+    rng: &mut R,
+) -> Result<FontFiles, ObfuscateError> {
+    let (plain, shadow) = validate_pair(plain_text, shadow_text, options.max_chars)?;
+    let src = Source::new(font_data)?;
+    let plain_gids = src.gids(&plain)?;
+    src.gids(&shadow)?;
+    let entries = shadow.into_iter().zip(plain_gids).collect();
+    let ttf = subset_font(&src, entries, font_config, options.harden, rng)?;
+    FontFiles::encode(ttf, options.only_ttf)
 }
 
-/// Enhanced obfuscation using Private Use Area Unicode codepoints
-pub fn obfuscate_plus(
+/// Enhanced obfuscation: each plain character is mapped to a random code point
+/// in the Private Use Area; the HTML entities to use are returned.
+pub fn obfuscate_plus<R: Rng + ?Sized>(
     plain_text: &str,
     font_data: &[u8],
     font_config: &FontConfig,
-    output_dir: &Path,
-    filename: &str,
-    only_ttf: bool,
-) -> Result<ObfuscatePlusResult, ObfuscateError> {
-    if str_has_whitespace(plain_text) {
-        return Err(ObfuscateError::HasWhitespace);
+    options: &Options,
+    rng: &mut R,
+) -> Result<PlusOutput, ObfuscateError> {
+    check_text(plain_text)?;
+    let plain: Vec<char> = deduplicate_str(plain_text).chars().collect();
+    check_count(&plain, options.max_chars.min(PUA_SIZE))?;
+    let src = Source::new(font_data)?;
+    let plain_gids = src.gids(&plain)?;
+
+    let mut codes: Vec<u32> = (PUA_START..=PUA_END).collect();
+    codes.shuffle(rng);
+
+    let mut entries = Vec::with_capacity(plain.len());
+    let mut html_entities = HashMap::with_capacity(plain.len());
+    for ((&c, gid), cp) in plain.iter().zip(plain_gids).zip(codes) {
+        let private = char::from_u32(cp).expect("PUA code points are valid chars");
+        entries.push((private, gid));
+        html_entities.insert(c.to_string(), format!("&#x{cp:x}"));
     }
-    if str_has_emoji(plain_text) {
-        return Err(ObfuscateError::HasEmoji);
-    }
-
-    let plain_text = deduplicate_str(plain_text);
-    let plain_chars: Vec<char> = plain_text.chars().collect();
-
-    let font = FontRef::new(font_data).map_err(|e| ObfuscateError::FontRead(e.to_string()))?;
-    let cmap_table = font
-        .cmap()
-        .map_err(|e| ObfuscateError::FontRead(e.to_string()))?;
-    let head = font
-        .head()
-        .map_err(|e| ObfuscateError::FontRead(e.to_string()))?;
-    let hhea = font
-        .hhea()
-        .map_err(|e| ObfuscateError::FontRead(e.to_string()))?;
-    let hmtx = font
-        .hmtx()
-        .map_err(|e| ObfuscateError::FontRead(e.to_string()))?;
-    let loca = font
-        .loca(if head.index_to_loc_format() == 1 {
-            Some(true)
-        } else {
-            Some(false)
-        })
-        .map_err(|e| ObfuscateError::FontRead(e.to_string()))?;
-    let glyf_table = font
-        .glyf()
-        .map_err(|e| ObfuscateError::FontRead(e.to_string()))?;
-
-    for &c in &plain_chars {
-        if cmap_lookup(&cmap_table, c as u32).is_none() {
-            return Err(ObfuscateError::MissingChar(c));
-        }
-    }
-
-    // Sample random Private Use Area codepoints
-    let mut rng = rand::rng();
-    let mut private_pool: Vec<u32> = (0xE000..=0xF8FF).collect();
-    private_pool.shuffle(&mut rng);
-    let private_codes: Vec<u32> = private_pool[..plain_chars.len()].to_vec();
-
-    let mut glyph_entries: Vec<(Option<WriteGlyph>, u16, i16)> = Vec::new();
-    let mut cmap_mappings: Vec<(char, GlyphId)> = Vec::new();
-    let mut html_entities = HashMap::new();
-
-    // .notdef
-    let notdef_id = GlyphId::new(0);
-    let notdef_glyph = read_glyph_from_table(&glyf_table, &loca, notdef_id);
-    let (notdef_aw, notdef_lsb) = read_hmtx_entry(&hmtx, notdef_id, hhea.number_of_h_metrics());
-    glyph_entries.push((notdef_glyph, notdef_aw, notdef_lsb));
-
-    for (i, &plain_c) in plain_chars.iter().enumerate() {
-        let plain_gid = cmap_lookup(&cmap_table, plain_c as u32).unwrap();
-        let glyph = read_glyph_from_table(&glyf_table, &loca, plain_gid);
-        let (aw, lsb) = read_hmtx_entry(&hmtx, plain_gid, hhea.number_of_h_metrics());
-        glyph_entries.push((glyph, aw, lsb));
-
-        let private_cp = private_codes[i];
-        let private_char = char::from_u32(private_cp).unwrap();
-        cmap_mappings.push((private_char, GlyphId::new(u32::try_from(i).unwrap() + 1)));
-        html_entities.insert(plain_c.to_string(), format!("&#x{private_cp:x}"));
-    }
-
-    let ttf_bytes = build_font(
-        &glyph_entries,
-        &cmap_mappings,
-        head.units_per_em(),
-        hhea.ascender().to_i16(),
-        hhea.descender().to_i16(),
-        font_config,
-    )?;
-
-    std::fs::create_dir_all(output_dir)?;
-    let ttf_path = output_dir.join(format!("{filename}.ttf"));
-    std::fs::write(&ttf_path, &ttf_bytes)?;
-
-    let mut files = HashMap::new();
-    files.insert("ttf".into(), ttf_path);
-
-    if !only_ttf {
-        let woff2_path = output_dir.join(format!("{filename}.woff2"));
-        convert_ttf_to_woff2(&ttf_bytes, &woff2_path)?;
-        files.insert("woff2".into(), woff2_path);
-    }
-
-    Ok(ObfuscatePlusResult {
-        files,
+    let ttf = subset_font(&src, entries, font_config, options.harden, rng)?;
+    Ok(PlusOutput {
+        files: FontFiles::encode(ttf, options.only_ttf)?,
         html_entities,
     })
 }
 
-/// Read a glyph from the glyf table, converting to write-fonts type
-fn read_glyph_from_table(glyf: &Glyf, loca: &Loca, glyph_id: GlyphId) -> Option<WriteGlyph> {
-    let glyph = loca.get_glyf(glyph_id, glyf).ok()??;
-    match glyph {
-        ReadGlyph::Simple(ref simple) => Some(WriteGlyph::Simple(simple.to_owned_table())),
-        ReadGlyph::Composite(_) => {
-            // Most CJK characters are simple glyphs.
-            // Composite glyphs would need glyph ID remapping.
-            None
-        }
-    }
-}
-
-/// Read horizontal metrics for a glyph
-fn read_hmtx_entry(
-    hmtx: &read_fonts::tables::hmtx::Hmtx,
-    glyph_id: GlyphId,
-    num_long_metrics: u16,
-) -> (u16, i16) {
-    let gid = glyph_id.to_u32() as usize;
-    let num_long = num_long_metrics as usize;
-    if gid < num_long {
-        let record = hmtx.h_metrics().get(gid).unwrap();
-        (record.advance.get(), record.side_bearing.get())
-    } else {
-        let last_aw = hmtx.h_metrics().get(num_long - 1).unwrap().advance.get();
-        let lsb_idx = gid - num_long;
-        let lsb = hmtx
-            .left_side_bearings()
-            .get(lsb_idx)
-            .map(font_types::BigEndian::get)
-            .unwrap_or(0);
-        (last_aw, lsb)
-    }
-}
-
-/// Build a TrueType font from glyph data and mappings
-fn build_font(
-    glyph_entries: &[(Option<WriteGlyph>, u16, i16)],
-    cmap_mappings: &[(char, GlyphId)],
-    units_per_em: u16,
-    ascender: i16,
-    descender: i16,
-    font_config: &FontConfig,
-) -> Result<Vec<u8>, ObfuscateError> {
-    let num_glyphs =
-        u16::try_from(glyph_entries.len()).map_err(|_| ObfuscateError::TooManyGlyphs)?;
-
-    // Build glyf + loca
-    let mut glyf_builder = GlyfLocaBuilder::new();
-    for (glyph_opt, _, _) in glyph_entries {
-        match glyph_opt {
-            Some(g) => {
-                glyf_builder
-                    .add_glyph(g)
-                    .map_err(|e| ObfuscateError::FontBuild(e.to_string()))?;
-            }
-            None => {
-                let empty = WriteSimpleGlyph::default();
-                glyf_builder
-                    .add_glyph(&empty)
-                    .map_err(|e| ObfuscateError::FontBuild(e.to_string()))?;
-            }
-        }
-    }
-    let (glyf_table, loca_table, loca_format) = glyf_builder.build();
-
-    // Build cmap
-    let cmap = WriteCmap::from_mappings(cmap_mappings.iter().map(|&(c, gid)| (c, gid)))
-        .map_err(|e| ObfuscateError::FontBuild(format!("cmap: {e:?}")))?;
-
-    // Build hmtx
-    let h_metrics: Vec<LongMetric> = glyph_entries
-        .iter()
-        .map(|(_, aw, lsb)| LongMetric {
-            advance: *aw,
-            side_bearing: *lsb,
-        })
-        .collect();
-    let hmtx = WriteHmtx::new(h_metrics, vec![]);
-
-    // Build hhea
-    let max_aw = glyph_entries
-        .iter()
-        .map(|(_, aw, _)| *aw)
-        .max()
-        .unwrap_or(0);
-    let hhea = WriteHhea::new(
-        ascender.into(),
-        descender.into(),
-        0i16.into(),
-        max_aw.into(),
-        0i16.into(),
-        0i16.into(),
-        0i16.into(),
-        1,
-        0,
-        0,
-        num_glyphs,
-    );
-
-    // Build head
-    let index_to_loc_format = match loca_format {
-        LocaFormat::Short => 0i16,
-        LocaFormat::Long => 1i16,
-    };
-    let head = WriteHead::new(
-        write_fonts::types::Fixed::from_f64(1.0),
-        0,
-        write_fonts::tables::head::Flags::from_bits(0x000B).unwrap_or_default(),
-        units_per_em,
-        write_fonts::types::LongDateTime::new(0),
-        write_fonts::types::LongDateTime::new(0),
-        0,
-        0,
-        0,
-        0,
-        write_fonts::tables::head::MacStyle::empty(),
-        8,
-        index_to_loc_format,
-    );
-
-    // Build maxp
-    let maxp = WriteMaxp::new(num_glyphs);
-
-    // Build name table
-    let name = build_name_table(font_config);
-
-    // Build OS/2
-    let os2 = WriteOs2::default();
-
-    // Build post
-    let post = WritePost::new(
-        write_fonts::types::Fixed::from_f64(0.0),
-        (-100i16).into(),
-        50i16.into(),
-        0,
-        0,
-        0,
-        0,
-        0,
-    );
-
-    // Assemble font
-    let mut builder = FontBuilder::new();
-    builder
-        .add_table(&head)
-        .map_err(|e| ObfuscateError::FontBuild(e.to_string()))?;
-    builder
-        .add_table(&hhea)
-        .map_err(|e| ObfuscateError::FontBuild(e.to_string()))?;
-    builder
-        .add_table(&maxp)
-        .map_err(|e| ObfuscateError::FontBuild(e.to_string()))?;
-    builder
-        .add_table(&os2)
-        .map_err(|e| ObfuscateError::FontBuild(e.to_string()))?;
-    builder
-        .add_table(&name)
-        .map_err(|e| ObfuscateError::FontBuild(e.to_string()))?;
-    builder
-        .add_table(&cmap)
-        .map_err(|e| ObfuscateError::FontBuild(e.to_string()))?;
-    builder
-        .add_table(&post)
-        .map_err(|e| ObfuscateError::FontBuild(e.to_string()))?;
-    builder
-        .add_table(&hmtx)
-        .map_err(|e| ObfuscateError::FontBuild(e.to_string()))?;
-    builder
-        .add_table(&glyf_table)
-        .map_err(|e| ObfuscateError::FontBuild(e.to_string()))?;
-    builder
-        .add_table(&loca_table)
-        .map_err(|e| ObfuscateError::FontBuild(e.to_string()))?;
-
-    Ok(builder.build())
-}
-
-fn build_name_table(config: &FontConfig) -> WriteName {
-    use write_fonts::tables::name::NameRecord;
-
-    let ps_name = format!("{}-{}", config.family_name, config.style_name);
-    let full_name = format!("{} {}", config.family_name, config.style_name);
-
-    let entries: &[(u16, &str)] = &[
-        (0, &config.copyright),
-        (1, &config.family_name),
-        (2, &config.style_name),
-        (3, &ps_name),
-        (4, &full_name),
-        (5, &config.version),
-        (6, &ps_name),
-        (11, &config.vendor_url),
-    ];
-
-    let records: Vec<NameRecord> = entries
-        .iter()
-        .map(|(name_id, value)| {
-            NameRecord::new(
-                3,      // platformID: Windows
-                1,      // encodingID: Unicode BMP
-                0x0409, // languageID: English (US)
-                (*name_id).into(),
-                value.to_string().into(),
-            )
-        })
-        .collect();
-
-    WriteName::new(records)
-}
-
-/// Full-font obfuscation: keep all original glyphs, only swap specified pairs.
-/// This preserves the complete character set of the original font.
-pub fn obfuscate_full(
+/// Full-font obfuscation: keeps every glyph of the base font and only swaps
+/// the shapes of the shadow characters for those of the plain characters.
+pub fn obfuscate_full<R: Rng + ?Sized>(
     plain_text: &str,
     shadow_text: &str,
     font_data: &[u8],
-    output_dir: &Path,
-    filename: &str,
-    only_ttf: bool,
-) -> Result<ObfuscateResult, ObfuscateError> {
-    if str_has_whitespace(plain_text) || str_has_whitespace(shadow_text) {
-        return Err(ObfuscateError::HasWhitespace);
+    options: &Options,
+    rng: &mut R,
+) -> Result<FontFiles, ObfuscateError> {
+    let (plain, shadow) = validate_pair(plain_text, shadow_text, options.max_chars)?;
+    let src = Source::new(font_data)?;
+    if src.font.glyf().is_err() {
+        return Err(ObfuscateError::UnsupportedOutline);
     }
-    if str_has_emoji(plain_text) || str_has_emoji(shadow_text) {
-        return Err(ObfuscateError::HasEmoji);
+    let plain_gids = src.gids(&plain)?;
+    let shadow_gids = src.gids(&shadow)?;
+
+    // shadow glyph → glyph whose shape it should show
+    let swaps: HashMap<GlyphId, GlyphId> = shadow_gids.into_iter().zip(plain_gids).collect();
+    let targets: HashSet<GlyphId> = swaps.keys().copied().collect();
+    // Composite glyphs that use a replaced glyph as a component would change
+    // shape too; they are flattened from the original outlines.
+    let referencing = assemble::composites_referencing(&src.font, &targets)?;
+
+    let mut replacements = HashMap::with_capacity(swaps.len() + referencing.len());
+    for &gid in referencing.difference(&targets) {
+        replacements.insert(
+            gid,
+            Replacement {
+                source: GlyphSource::Outline(src.glyph(gid, false, rng)?),
+                metrics_from: gid,
+            },
+        );
     }
-
-    let plain_text = deduplicate_str(plain_text);
-    let shadow_text = deduplicate_str(shadow_text);
-
-    if plain_text == shadow_text {
-        return Err(ObfuscateError::SameText);
-    }
-
-    let plain_chars: Vec<char> = plain_text.chars().collect();
-    let shadow_chars: Vec<char> = shadow_text.chars().collect();
-
-    if plain_chars.len() != shadow_chars.len() {
-        return Err(ObfuscateError::LengthMismatch);
-    }
-
-    let font = FontRef::new(font_data).map_err(|e| ObfuscateError::FontRead(e.to_string()))?;
-    let cmap_table = font
-        .cmap()
-        .map_err(|e| ObfuscateError::FontRead(e.to_string()))?;
-    let head = font
-        .head()
-        .map_err(|e| ObfuscateError::FontRead(e.to_string()))?;
-    let hhea = font
-        .hhea()
-        .map_err(|e| ObfuscateError::FontRead(e.to_string()))?;
-    let hmtx = font
-        .hmtx()
-        .map_err(|e| ObfuscateError::FontRead(e.to_string()))?;
-    let maxp = font
-        .maxp()
-        .map_err(|e| ObfuscateError::FontRead(e.to_string()))?;
-    let loca = font
-        .loca(if head.index_to_loc_format() == 1 {
-            Some(true)
+    for (&shadow_gid, &plain_gid) in &swaps {
+        let source = if options.harden || referencing.contains(&plain_gid) {
+            GlyphSource::Outline(src.glyph(plain_gid, options.harden, rng)?)
         } else {
-            Some(false)
-        })
-        .map_err(|e| ObfuscateError::FontRead(e.to_string()))?;
-    let glyf_table = font
-        .glyf()
-        .map_err(|e| ObfuscateError::FontRead(e.to_string()))?;
-
-    for &c in &plain_chars {
-        if cmap_lookup(&cmap_table, c as u32).is_none() {
-            return Err(ObfuscateError::MissingChar(c));
-        }
-    }
-    for &c in &shadow_chars {
-        if cmap_lookup(&cmap_table, c as u32).is_none() {
-            return Err(ObfuscateError::MissingChar(c));
-        }
+            GlyphSource::Raw(plain_gid)
+        };
+        replacements.insert(
+            shadow_gid,
+            Replacement {
+                source,
+                metrics_from: plain_gid,
+            },
+        );
     }
 
-    // Build swap map: shadow glyph ID -> plain glyph ID (replace shadow's glyph with plain's)
-    let mut swap_map: HashMap<u32, u32> = HashMap::new();
-    for (&plain_c, &shadow_c) in plain_chars.iter().zip(shadow_chars.iter()) {
-        let plain_gid = cmap_lookup(&cmap_table, plain_c as u32).unwrap();
-        let shadow_gid = cmap_lookup(&cmap_table, shadow_c as u32).unwrap();
-        swap_map.insert(shadow_gid.to_u32(), plain_gid.to_u32());
-    }
-
-    let num_glyphs = maxp.num_glyphs();
-    let num_h_metrics = hhea.number_of_h_metrics();
-
-    // Rebuild glyf + loca with swapped glyphs
-    let mut glyf_builder = GlyfLocaBuilder::new();
-    let mut h_metrics: Vec<LongMetric> = Vec::with_capacity(num_glyphs as usize);
-
-    for gid in 0..u32::from(num_glyphs) {
-        // If this glyph should be swapped, use the source glyph instead
-        let source_gid = swap_map.get(&gid).copied().unwrap_or(gid);
-        let source_id = GlyphId::new(source_gid);
-        let glyph = read_glyph_from_table(&glyf_table, &loca, source_id);
-        match &glyph {
-            Some(g) => {
-                glyf_builder
-                    .add_glyph(g)
-                    .map_err(|e| ObfuscateError::FontBuild(e.to_string()))?;
-            }
-            None => {
-                let empty = WriteSimpleGlyph::default();
-                glyf_builder
-                    .add_glyph(&empty)
-                    .map_err(|e| ObfuscateError::FontBuild(e.to_string()))?;
-            }
-        }
-
-        let (aw, lsb) = read_hmtx_entry(&hmtx, source_id, num_h_metrics);
-        h_metrics.push(LongMetric {
-            advance: aw,
-            side_bearing: lsb,
-        });
-    }
-
-    let (new_glyf, new_loca, loca_format) = glyf_builder.build();
-    let new_hmtx = WriteHmtx::new(h_metrics, vec![]);
-
-    // Build font: copy most tables from original, replace glyf/loca/hmtx
-    let mut builder = FontBuilder::new();
-    builder
-        .add_table(&new_glyf)
-        .map_err(|e| ObfuscateError::FontBuild(e.to_string()))?;
-    builder
-        .add_table(&new_loca)
-        .map_err(|e| ObfuscateError::FontBuild(e.to_string()))?;
-    builder
-        .add_table(&new_hmtx)
-        .map_err(|e| ObfuscateError::FontBuild(e.to_string()))?;
-
-    // Update head's index_to_loc_format
-    let new_head = WriteHead::new(
-        write_fonts::types::Fixed::from_f64(head.font_revision().to_f64()),
-        0,
-        write_fonts::tables::head::Flags::from_bits(head.flags().bits()).unwrap_or_default(),
-        head.units_per_em(),
-        head.created(),
-        head.modified(),
-        head.x_min(),
-        head.y_min(),
-        head.x_max(),
-        head.y_max(),
-        write_fonts::tables::head::MacStyle::from_bits(head.mac_style().bits()).unwrap_or_default(),
-        head.lowest_rec_ppem(),
-        match loca_format {
-            LocaFormat::Short => 0i16,
-            LocaFormat::Long => 1i16,
+    let names = FontConfig::anonymous(rng);
+    let ttf = assemble::build_full(
+        &src.font,
+        &replacements,
+        &Identity {
+            names: &names,
+            anonymize: options.harden,
         },
-    );
-    builder
-        .add_table(&new_head)
-        .map_err(|e| ObfuscateError::FontBuild(e.to_string()))?;
-
-    // Update hhea with correct number_of_h_metrics
-    let new_hhea = WriteHhea::new(
-        hhea.ascender().to_i16().into(),
-        hhea.descender().to_i16().into(),
-        hhea.line_gap().to_i16().into(),
-        hhea.advance_width_max().to_u16().into(),
-        hhea.min_left_side_bearing().to_i16().into(),
-        hhea.min_right_side_bearing().to_i16().into(),
-        hhea.x_max_extent().to_i16().into(),
-        hhea.caret_slope_rise(),
-        hhea.caret_slope_run(),
-        hhea.caret_offset(),
-        num_glyphs, // all glyphs have full metrics
-    );
-    builder
-        .add_table(&new_hhea)
-        .map_err(|e| ObfuscateError::FontBuild(e.to_string()))?;
-
-    // Copy all other tables from the original font
-    builder.copy_missing_tables(font);
-
-    let ttf_bytes = builder.build();
-
-    std::fs::create_dir_all(output_dir)?;
-    let ttf_path = output_dir.join(format!("{filename}.ttf"));
-    std::fs::write(&ttf_path, &ttf_bytes)?;
-
-    let mut files = HashMap::new();
-    files.insert("ttf".into(), ttf_path);
-
-    if !only_ttf {
-        let woff2_path = output_dir.join(format!("{filename}.woff2"));
-        convert_ttf_to_woff2(&ttf_bytes, &woff2_path)?;
-        files.insert("woff2".into(), woff2_path);
-    }
-
-    Ok(ObfuscateResult { files })
-}
-
-/// Convert TTF bytes to WOFF2 format
-fn convert_ttf_to_woff2(ttf_bytes: &[u8], output_path: &Path) -> Result<(), ObfuscateError> {
-    let woff2_bytes = ttf2woff2::encode(ttf_bytes, ttf2woff2::BrotliQuality::default())
-        .map_err(|e| ObfuscateError::FontBuild(format!("woff2 encoding: {e}")))?;
-    std::fs::write(output_path, woff2_bytes)?;
-    Ok(())
+    )?;
+    FontFiles::encode(ttf, options.only_ttf)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::FontConfig;
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+    use read_fonts::tables::cmap::Cmap;
+
+    /// Look up a code point in a generated font's cmap.
+    fn cmap_lookup(cmap: &Cmap, codepoint: u32) -> Option<GlyphId> {
+        cmap.encoding_records().iter().find_map(|record| {
+            let subtable = record.subtable(cmap.offset_data()).ok()?;
+            subtable.map_codepoint(codepoint)
+        })
+    }
+
+    /// Deterministic options for structural tests: no hardening.
+    fn opts(only_ttf: bool) -> Options {
+        Options {
+            only_ttf,
+            harden: false,
+            max_chars: crate::config::DEFAULT_MAX_CHARS,
+        }
+    }
+
+    fn rng() -> StdRng {
+        StdRng::seed_from_u64(0x5eed)
+    }
+
+    trait Generated {
+        fn ttf_bytes(&self) -> Vec<u8>;
+        fn woff2_bytes(&self) -> Option<Vec<u8>>;
+    }
+
+    impl Generated for FontFiles {
+        fn ttf_bytes(&self) -> Vec<u8> {
+            self.ttf.clone()
+        }
+        fn woff2_bytes(&self) -> Option<Vec<u8>> {
+            self.woff2.clone()
+        }
+    }
+
+    impl Generated for PlusOutput {
+        fn ttf_bytes(&self) -> Vec<u8> {
+            self.files.ttf.clone()
+        }
+        fn woff2_bytes(&self) -> Option<Vec<u8>> {
+            self.files.woff2.clone()
+        }
+    }
 
     fn load_base_font() -> Vec<u8> {
         std::fs::read("base-font/KaiGenGothicCN-Regular.ttf")
@@ -711,15 +430,13 @@ mod tests {
     #[test]
     fn obfuscate_rejects_whitespace_in_plain() {
         let font = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
         let err = obfuscate(
             "hello world",
             "abcdefghijk",
             &font,
             &default_config(),
-            dir.path(),
-            "t",
-            true,
+            &opts(true),
+            &mut rng(),
         )
         .unwrap_err();
         assert!(matches!(err, ObfuscateError::HasWhitespace));
@@ -728,15 +445,13 @@ mod tests {
     #[test]
     fn obfuscate_rejects_whitespace_in_shadow() {
         let font = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
         let err = obfuscate(
             "abcde",
             "a b c",
             &font,
             &default_config(),
-            dir.path(),
-            "t",
-            true,
+            &opts(true),
+            &mut rng(),
         )
         .unwrap_err();
         assert!(matches!(err, ObfuscateError::HasWhitespace));
@@ -745,15 +460,13 @@ mod tests {
     #[test]
     fn obfuscate_rejects_emoji() {
         let font = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
         let err = obfuscate(
             "hello😀",
             "abcdef",
             &font,
             &default_config(),
-            dir.path(),
-            "t",
-            true,
+            &opts(true),
+            &mut rng(),
         )
         .unwrap_err();
         assert!(matches!(err, ObfuscateError::HasEmoji));
@@ -762,15 +475,13 @@ mod tests {
     #[test]
     fn obfuscate_rejects_same_text() {
         let font = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
         let err = obfuscate(
             "abc",
             "abc",
             &font,
             &default_config(),
-            dir.path(),
-            "t",
-            true,
+            &opts(true),
+            &mut rng(),
         )
         .unwrap_err();
         assert!(matches!(err, ObfuscateError::SameText));
@@ -779,25 +490,29 @@ mod tests {
     #[test]
     fn obfuscate_rejects_length_mismatch() {
         let font = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
-        let err =
-            obfuscate("abc", "de", &font, &default_config(), dir.path(), "t", true).unwrap_err();
+        let err = obfuscate(
+            "abc",
+            "de",
+            &font,
+            &default_config(),
+            &opts(true),
+            &mut rng(),
+        )
+        .unwrap_err();
         assert!(matches!(err, ObfuscateError::LengthMismatch));
     }
 
     #[test]
     fn obfuscate_deduplicates_then_checks_length() {
         let font = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
         // "aabb" dedup -> "ab", "cd" dedup -> "cd" — lengths match
         let result = obfuscate(
             "aabb",
             "ccdd",
             &font,
             &default_config(),
-            dir.path(),
-            "t",
-            true,
+            &opts(true),
+            &mut rng(),
         );
         assert!(result.is_ok());
     }
@@ -807,23 +522,20 @@ mod tests {
     #[test]
     fn obfuscate_produces_valid_ttf() {
         let font = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
         let result = obfuscate(
             "abc",
             "xyz",
             &font,
             &default_config(),
-            dir.path(),
-            "test",
-            true,
+            &opts(true),
+            &mut rng(),
         )
         .unwrap();
 
-        let ttf_path = &result.files["ttf"];
-        assert!(ttf_path.exists());
+        assert!(!result.ttf_bytes().is_empty());
 
         // Parse the generated font and verify it's valid
-        let generated = std::fs::read(ttf_path).unwrap();
+        let generated = result.ttf_bytes();
         let gen_font = FontRef::new(&generated).expect("generated TTF should be parseable");
 
         // Should have required tables
@@ -837,19 +549,17 @@ mod tests {
     #[test]
     fn obfuscate_cmap_maps_shadow_chars() {
         let font = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
         let result = obfuscate(
             "abc",
             "xyz",
             &font,
             &default_config(),
-            dir.path(),
-            "test",
-            true,
+            &opts(true),
+            &mut rng(),
         )
         .unwrap();
 
-        let generated = std::fs::read(&result.files["ttf"]).unwrap();
+        let generated = result.ttf_bytes();
         let gen_font = FontRef::new(&generated).unwrap();
         let cmap = gen_font.cmap().unwrap();
 
@@ -867,19 +577,17 @@ mod tests {
     #[test]
     fn obfuscate_with_cjk_chars() {
         let font = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
         let result = obfuscate(
             "真好",
             "假的",
             &font,
             &default_config(),
-            dir.path(),
-            "cjk",
-            true,
+            &opts(true),
+            &mut rng(),
         )
         .unwrap();
 
-        let generated = std::fs::read(&result.files["ttf"]).unwrap();
+        let generated = result.ttf_bytes();
         let gen_font = FontRef::new(&generated).unwrap();
         let cmap = gen_font.cmap().unwrap();
 
@@ -892,19 +600,17 @@ mod tests {
     #[test]
     fn obfuscate_with_digits() {
         let font = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
         let result = obfuscate(
             "0123456789",
             "9876543210",
             &font,
             &default_config(),
-            dir.path(),
-            "digits",
-            true,
+            &opts(true),
+            &mut rng(),
         )
         .unwrap();
 
-        let generated = std::fs::read(&result.files["ttf"]).unwrap();
+        let generated = result.ttf_bytes();
         let gen_font = FontRef::new(&generated).unwrap();
         let maxp = gen_font.maxp().unwrap();
         // .notdef + 10 digits = 11 glyphs
@@ -914,48 +620,42 @@ mod tests {
     #[test]
     fn obfuscate_generates_woff2_when_requested() {
         let font = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
         let result = obfuscate(
             "abc",
             "xyz",
             &font,
             &default_config(),
-            dir.path(),
-            "woff2test",
-            false,
+            &opts(false),
+            &mut rng(),
         )
         .unwrap();
 
-        assert!(result.files.contains_key("ttf"));
-        assert!(result.files.contains_key("woff2"));
-        let woff2_path = &result.files["woff2"];
-        assert!(woff2_path.exists());
+        assert!(!result.ttf_bytes().is_empty());
+        assert!(result.woff2_bytes().is_some());
 
-        let woff2_data = std::fs::read(woff2_path).unwrap();
+        let woff2_data = result.woff2_bytes().unwrap();
         // WOFF2 magic number: 'wOF2' = 0x774F4632
         assert_eq!(&woff2_data[..4], b"wOF2");
         // WOFF2 should be smaller than TTF
-        let ttf_data = std::fs::read(&result.files["ttf"]).unwrap();
+        let ttf_data = result.ttf_bytes();
         assert!(woff2_data.len() < ttf_data.len());
     }
 
     #[test]
     fn obfuscate_only_ttf_skips_woff2() {
         let font = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
         let result = obfuscate(
             "abc",
             "xyz",
             &font,
             &default_config(),
-            dir.path(),
-            "ttfonly",
-            true,
+            &opts(true),
+            &mut rng(),
         )
         .unwrap();
 
-        assert!(result.files.contains_key("ttf"));
-        assert!(!result.files.contains_key("woff2"));
+        assert!(!result.ttf_bytes().is_empty());
+        assert!(!result.woff2_bytes().is_some());
     }
 
     // ── obfuscate_plus tests ──
@@ -963,14 +663,12 @@ mod tests {
     #[test]
     fn obfuscate_plus_rejects_whitespace() {
         let font = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
         let err = obfuscate_plus(
             "hello world",
             &font,
             &default_config(),
-            dir.path(),
-            "t",
-            true,
+            &opts(true),
+            &mut rng(),
         )
         .unwrap_err();
         assert!(matches!(err, ObfuscateError::HasWhitespace));
@@ -979,28 +677,25 @@ mod tests {
     #[test]
     fn obfuscate_plus_rejects_emoji() {
         let font = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
-        let err =
-            obfuscate_plus("hello😀", &font, &default_config(), dir.path(), "t", true).unwrap_err();
+        let err = obfuscate_plus("hello😀", &font, &default_config(), &opts(true), &mut rng())
+            .unwrap_err();
         assert!(matches!(err, ObfuscateError::HasEmoji));
     }
 
     #[test]
     fn obfuscate_plus_produces_valid_font_and_entities() {
         let font = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
         let result = obfuscate_plus(
             "价格998元",
             &font,
             &default_config(),
-            dir.path(),
-            "plus",
-            true,
+            &opts(true),
+            &mut rng(),
         )
         .unwrap();
 
         // Should have TTF file
-        assert!(result.files["ttf"].exists());
+        assert!(!result.ttf_bytes().is_empty());
 
         // Should have html_entities for each unique char
         let unique_chars: Vec<char> = deduplicate_str("价格998元").chars().collect();
@@ -1017,11 +712,10 @@ mod tests {
     #[test]
     fn obfuscate_plus_uses_private_use_area() {
         let font = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
         let result =
-            obfuscate_plus("abc", &font, &default_config(), dir.path(), "pua", true).unwrap();
+            obfuscate_plus("abc", &font, &default_config(), &opts(true), &mut rng()).unwrap();
 
-        let generated = std::fs::read(&result.files["ttf"]).unwrap();
+        let generated = result.ttf_bytes();
         let gen_font = FontRef::new(&generated).unwrap();
         let cmap = gen_font.cmap().unwrap();
 
@@ -1047,40 +741,30 @@ mod tests {
     #[test]
     fn obfuscate_plus_generates_woff2() {
         let font = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
-        let result = obfuscate_plus(
-            "abc",
-            &font,
-            &default_config(),
-            dir.path(),
-            "pluswoff",
-            false,
-        )
-        .unwrap();
+        let result =
+            obfuscate_plus("abc", &font, &default_config(), &opts(false), &mut rng()).unwrap();
 
-        assert!(result.files.contains_key("woff2"));
-        let woff2_data = std::fs::read(&result.files["woff2"]).unwrap();
+        assert!(result.woff2_bytes().is_some());
+        let woff2_data = result.woff2_bytes().unwrap();
         assert_eq!(&woff2_data[..4], b"wOF2");
     }
 
     #[test]
     fn obfuscate_plus_deduplicates_input() {
         let font = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
         let result = obfuscate_plus(
             "aaabbbccc",
             &font,
             &default_config(),
-            dir.path(),
-            "dedup",
-            true,
+            &opts(true),
+            &mut rng(),
         )
         .unwrap();
 
         // Should only have 3 entities (a, b, c)
         assert_eq!(result.html_entities.len(), 3);
 
-        let generated = std::fs::read(&result.files["ttf"]).unwrap();
+        let generated = result.ttf_bytes();
         let gen_font = FontRef::new(&generated).unwrap();
         let maxp = gen_font.maxp().unwrap();
         // .notdef + 3 glyphs = 4
@@ -1094,20 +778,17 @@ mod tests {
         let font_data = load_base_font();
         let source = FontRef::new(&font_data).unwrap();
         let source_hhea = source.hhea().unwrap();
-
-        let dir = tempfile::tempdir().unwrap();
         let result = obfuscate(
             "abc",
             "xyz",
             &font_data,
             &default_config(),
-            dir.path(),
-            "metrics",
-            true,
+            &opts(true),
+            &mut rng(),
         )
         .unwrap();
 
-        let generated = std::fs::read(&result.files["ttf"]).unwrap();
+        let generated = result.ttf_bytes();
         let gen_font = FontRef::new(&generated).unwrap();
         let gen_hhea = gen_font.hhea().unwrap();
 
@@ -1130,10 +811,9 @@ mod tests {
     #[test]
     fn obfuscate_full_produces_valid_ttf() {
         let font = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
-        let result = obfuscate_full("真好", "假的", &font, dir.path(), "full", true).unwrap();
+        let result = obfuscate_full("真好", "假的", &font, &opts(true), &mut rng()).unwrap();
 
-        let generated = std::fs::read(&result.files["ttf"]).unwrap();
+        let generated = result.ttf_bytes();
         let gen_font = FontRef::new(&generated).expect("generated TTF should be parseable");
         assert!(gen_font.head().is_ok());
         assert!(gen_font.cmap().is_ok());
@@ -1145,12 +825,9 @@ mod tests {
         let font_data = load_base_font();
         let source = FontRef::new(&font_data).unwrap();
         let source_maxp = source.maxp().unwrap();
+        let result = obfuscate_full("真好", "假的", &font_data, &opts(true), &mut rng()).unwrap();
 
-        let dir = tempfile::tempdir().unwrap();
-        let result =
-            obfuscate_full("真好", "假的", &font_data, dir.path(), "full_all", true).unwrap();
-
-        let generated = std::fs::read(&result.files["ttf"]).unwrap();
+        let generated = result.ttf_bytes();
         let gen_font = FontRef::new(&generated).unwrap();
         let gen_maxp = gen_font.maxp().unwrap();
 
@@ -1161,10 +838,9 @@ mod tests {
     #[test]
     fn obfuscate_full_keeps_unrelated_chars_in_cmap() {
         let font_data = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
-        let result = obfuscate_full("真", "假", &font_data, dir.path(), "full_cmap", true).unwrap();
+        let result = obfuscate_full("真", "假", &font_data, &opts(true), &mut rng()).unwrap();
 
-        let generated = std::fs::read(&result.files["ttf"]).unwrap();
+        let generated = result.ttf_bytes();
         let gen_font = FontRef::new(&generated).unwrap();
         let cmap = gen_font.cmap().unwrap();
 
@@ -1180,28 +856,25 @@ mod tests {
     #[test]
     fn obfuscate_full_rejects_whitespace() {
         let font = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
-        let err =
-            obfuscate_full("hello world", "abcdefghijk", &font, dir.path(), "t", true).unwrap_err();
+        let err = obfuscate_full("hello world", "abcdefghijk", &font, &opts(true), &mut rng())
+            .unwrap_err();
         assert!(matches!(err, ObfuscateError::HasWhitespace));
     }
 
     #[test]
     fn obfuscate_full_rejects_length_mismatch() {
         let font = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
-        let err = obfuscate_full("abc", "de", &font, dir.path(), "t", true).unwrap_err();
+        let err = obfuscate_full("abc", "de", &font, &opts(true), &mut rng()).unwrap_err();
         assert!(matches!(err, ObfuscateError::LengthMismatch));
     }
 
     #[test]
     fn obfuscate_full_generates_woff2() {
         let font = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
-        let result = obfuscate_full("ab", "xy", &font, dir.path(), "full_woff2", false).unwrap();
+        let result = obfuscate_full("ab", "xy", &font, &opts(false), &mut rng()).unwrap();
 
-        assert!(result.files.contains_key("woff2"));
-        let woff2_data = std::fs::read(&result.files["woff2"]).unwrap();
+        assert!(result.woff2_bytes().is_some());
+        let woff2_data = result.woff2_bytes().unwrap();
         assert_eq!(&woff2_data[..4], b"wOF2");
     }
 
@@ -1210,16 +883,14 @@ mod tests {
     #[test]
     fn obfuscate_rejects_missing_char() {
         let font = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
         let rare = '\u{10FFFD}';
         let err = obfuscate(
             &rare.to_string(),
             "a",
             &font,
             &default_config(),
-            dir.path(),
-            "t",
-            true,
+            &opts(true),
+            &mut rng(),
         )
         .unwrap_err();
         assert!(matches!(err, ObfuscateError::MissingChar(_)));
@@ -1231,19 +902,17 @@ mod tests {
     #[test]
     fn ttf_has_valid_header() {
         let font = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
         let result = obfuscate(
             "abc",
             "xyz",
             &font,
             &default_config(),
-            dir.path(),
-            "header",
-            true,
+            &opts(true),
+            &mut rng(),
         )
         .unwrap();
 
-        let data = std::fs::read(&result.files["ttf"]).unwrap();
+        let data = result.ttf_bytes();
         // TrueType sfVersion: 00 01 00 00
         assert!(data.len() > 12, "TTF file too small");
         assert_eq!(
@@ -1257,19 +926,17 @@ mod tests {
     #[test]
     fn ttf_has_all_required_tables() {
         let font = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
         let result = obfuscate(
             "真好棒",
             "假的坏",
             &font,
             &default_config(),
-            dir.path(),
-            "tables",
-            true,
+            &opts(true),
+            &mut rng(),
         )
         .unwrap();
 
-        let data = std::fs::read(&result.files["ttf"]).unwrap();
+        let data = result.ttf_bytes();
         let gen_font = FontRef::new(&data).unwrap();
 
         // All tables required for a valid TrueType font on Windows
@@ -1318,19 +985,17 @@ mod tests {
     #[test]
     fn ttf_head_table_valid() {
         let font = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
         let result = obfuscate(
             "ab",
             "xy",
             &font,
             &default_config(),
-            dir.path(),
-            "headcheck",
-            true,
+            &opts(true),
+            &mut rng(),
         )
         .unwrap();
 
-        let data = std::fs::read(&result.files["ttf"]).unwrap();
+        let data = result.ttf_bytes();
         let gen_font = FontRef::new(&data).unwrap();
         let head = gen_font.head().unwrap();
 
@@ -1351,19 +1016,17 @@ mod tests {
     #[test]
     fn ttf_maxp_matches_glyph_count() {
         let font = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
         let result = obfuscate(
             "abcde",
             "vwxyz",
             &font,
             &default_config(),
-            dir.path(),
-            "maxp",
-            true,
+            &opts(true),
+            &mut rng(),
         )
         .unwrap();
 
-        let data = std::fs::read(&result.files["ttf"]).unwrap();
+        let data = result.ttf_bytes();
         let gen_font = FontRef::new(&data).unwrap();
         let maxp = gen_font.maxp().unwrap();
         let head = gen_font.head().unwrap();
@@ -1386,19 +1049,17 @@ mod tests {
     #[test]
     fn ttf_hhea_hmtx_consistent() {
         let font = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
         let result = obfuscate(
             "abc",
             "xyz",
             &font,
             &default_config(),
-            dir.path(),
-            "hmetrics",
-            true,
+            &opts(true),
+            &mut rng(),
         )
         .unwrap();
 
-        let data = std::fs::read(&result.files["ttf"]).unwrap();
+        let data = result.ttf_bytes();
         let gen_font = FontRef::new(&data).unwrap();
         let hhea = gen_font.hhea().unwrap();
         let hmtx = gen_font.hmtx().unwrap();
@@ -1415,19 +1076,17 @@ mod tests {
     #[test]
     fn ttf_roundtrip_parseable() {
         let font = load_base_font();
-        let dir = tempfile::tempdir().unwrap();
         let result = obfuscate(
             "真0123456789好",
             "假6982075431的",
             &font,
             &default_config(),
-            dir.path(),
-            "roundtrip",
-            true,
+            &opts(true),
+            &mut rng(),
         )
         .unwrap();
 
-        let data = std::fs::read(&result.files["ttf"]).unwrap();
+        let data = result.ttf_bytes();
 
         // First parse
         let font1 = FontRef::new(&data).unwrap();
@@ -1542,20 +1201,17 @@ mod tests {
     // ── Assert helpers ──
 
     fn assert_obfuscate(font_data: &[u8], font_name: &str, plain: &str, shadow: &str, label: &str) {
-        let dir = tempfile::tempdir().unwrap();
-        let tag = format!("{font_name}_{label}");
         let result = obfuscate(
             plain,
             shadow,
             font_data,
             &default_config(),
-            dir.path(),
-            &tag,
-            true,
+            &opts(true),
+            &mut rng(),
         )
         .unwrap_or_else(|e| panic!("{font_name}/{label}: obfuscate failed: {e}"));
 
-        let data = std::fs::read(&result.files["ttf"]).unwrap();
+        let data = result.ttf_bytes();
         let parsed = FontRef::new(&data)
             .unwrap_or_else(|e| panic!("{font_name}/{label}: parse failed: {e}"));
         let cmap = parsed.cmap().unwrap();
@@ -1568,9 +1224,7 @@ mod tests {
     }
 
     fn assert_obfuscate_plus(font_data: &[u8], font_name: &str, input: &str, label: &str) {
-        let dir = tempfile::tempdir().unwrap();
-        let tag = format!("{font_name}_{label}_plus");
-        let result = obfuscate_plus(input, font_data, &default_config(), dir.path(), &tag, true)
+        let result = obfuscate_plus(input, font_data, &default_config(), &opts(true), &mut rng())
             .unwrap_or_else(|e| panic!("{font_name}/{label}/plus({input}): failed: {e}"));
 
         let unique: Vec<char> = deduplicate_str(input).chars().collect();
@@ -1580,7 +1234,7 @@ mod tests {
             "{font_name}/{label}/plus: entity count mismatch"
         );
 
-        let data = std::fs::read(&result.files["ttf"]).unwrap();
+        let data = result.ttf_bytes();
         let parsed = FontRef::new(&data).unwrap();
         let cmap = parsed.cmap().unwrap();
         for (ch, entity) in &result.html_entities {
@@ -1598,20 +1252,17 @@ mod tests {
     }
 
     fn assert_ttf_structure(font_data: &[u8], font_name: &str, plain: &str, shadow: &str) {
-        let dir = tempfile::tempdir().unwrap();
-        let tag = format!("{font_name}_struct");
         let result = obfuscate(
             plain,
             shadow,
             font_data,
             &default_config(),
-            dir.path(),
-            &tag,
-            true,
+            &opts(true),
+            &mut rng(),
         )
         .unwrap_or_else(|e| panic!("{font_name}/struct: {e}"));
 
-        let data = std::fs::read(&result.files["ttf"]).unwrap();
+        let data = result.ttf_bytes();
         assert_eq!(
             &data[0..4],
             &[0x00, 0x01, 0x00, 0x00],
@@ -1641,21 +1292,17 @@ mod tests {
         let source = FontRef::new(font_data).unwrap();
         let src_head = source.head().unwrap();
         let src_hhea = source.hhea().unwrap();
-
-        let dir = tempfile::tempdir().unwrap();
-        let tag = format!("{font_name}_metrics");
         let result = obfuscate(
             plain,
             shadow,
             font_data,
             &default_config(),
-            dir.path(),
-            &tag,
-            true,
+            &opts(true),
+            &mut rng(),
         )
         .unwrap_or_else(|e| panic!("{font_name}/metrics: {e}"));
 
-        let data = std::fs::read(&result.files["ttf"]).unwrap();
+        let data = result.ttf_bytes();
         let parsed = FontRef::new(&data).unwrap();
         assert_eq!(
             parsed.head().unwrap().units_per_em(),
@@ -1728,22 +1375,478 @@ mod tests {
             let font_data = load_font(path);
             let groups = detect_groups(&font_data);
             let (plain, shadow) = groups[0].pairs[0];
-            let dir = tempfile::tempdir().unwrap();
-            let tag = format!("{name}_woff2");
             let result = obfuscate(
                 plain,
                 shadow,
                 &font_data,
                 &default_config(),
-                dir.path(),
-                &tag,
-                false,
+                &opts(false),
+                &mut rng(),
             )
             .unwrap_or_else(|e| panic!("{name}/woff2: {e}"));
 
-            assert!(result.files.contains_key("woff2"), "{name}: no woff2");
-            let woff2 = std::fs::read(&result.files["woff2"]).unwrap();
+            assert!(result.woff2_bytes().is_some(), "{name}: no woff2");
+            let woff2 = result.woff2_bytes().unwrap();
             assert_eq!(&woff2[..4], b"wOF2", "{name}: bad woff2 magic");
         }
+    }
+}
+
+/// End-to-end checks of the generated outlines and tables.
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+    use kurbo::{BezPath, PathEl, Shape};
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+    use read_fonts::types::Tag;
+
+    fn font(name: &str) -> Vec<u8> {
+        std::fs::read(format!("base-font/{name}")).unwrap()
+    }
+
+    fn options(harden: bool) -> Options {
+        Options {
+            only_ttf: true,
+            harden,
+            max_chars: crate::config::DEFAULT_MAX_CHARS,
+        }
+    }
+
+    fn rng(seed: u64) -> StdRng {
+        StdRng::seed_from_u64(seed)
+    }
+
+    /// Outline drawn for `c` by a font, as a renderer would see it.
+    fn drawn(data: &[u8], c: char) -> BezPath {
+        let font = FontRef::new(data).unwrap();
+        let gid = font.charmap().map(c).unwrap();
+        glyph_path(&font.outline_glyphs(), gid).unwrap()
+    }
+
+    fn points(path: &BezPath) -> Vec<kurbo::Point> {
+        path.elements()
+            .iter()
+            .flat_map(|el| match *el {
+                PathEl::MoveTo(p) | PathEl::LineTo(p) => vec![p],
+                PathEl::QuadTo(a, b) => vec![a, b],
+                PathEl::CurveTo(a, b, c) => vec![a, b, c],
+                PathEl::ClosePath => vec![],
+            })
+            .collect()
+    }
+
+    fn commands(path: &BezPath) -> Vec<char> {
+        path.elements()
+            .iter()
+            .map(|el| match el {
+                PathEl::MoveTo(_) => 'M',
+                PathEl::LineTo(_) => 'L',
+                PathEl::QuadTo(..) => 'Q',
+                PathEl::CurveTo(..) => 'C',
+                PathEl::ClosePath => 'Z',
+            })
+            .collect()
+    }
+
+    /// Same drawing commands with coordinates equal up to integer rounding.
+    fn assert_same_outline(a: &BezPath, b: &BezPath, what: &str) {
+        assert_eq!(commands(a), commands(b), "{what}: commands");
+        let (pa, pb) = (points(a), points(b));
+        assert_eq!(pa.len(), pb.len(), "{what}: point count");
+        for (x, y) in pa.iter().zip(&pb) {
+            assert!(
+                (x.x - y.x).abs() <= 1.0 && (x.y - y.y).abs() <= 1.0,
+                "{what}: {x:?} vs {y:?}"
+            );
+        }
+    }
+
+    fn hmtx_of(data: &[u8], c: char) -> (u16, i16) {
+        let font = FontRef::new(data).unwrap();
+        let gid = font.charmap().map(c).unwrap();
+        let hmtx = font.hmtx().unwrap();
+        (hmtx.advance(gid).unwrap(), hmtx.side_bearing(gid).unwrap())
+    }
+
+    fn has_table(data: &[u8], tag: [u8; 4]) -> bool {
+        FontRef::new(data)
+            .unwrap()
+            .table_data(Tag::new(&tag))
+            .is_some()
+    }
+
+    #[test]
+    fn unhardened_subset_reproduces_source_outlines() {
+        for (name, plain, shadow) in [
+            ("KaiGenGothicCN-Regular.ttf", "真好", "假的"),
+            ("Roboto-Regular.ttf", "éÅ", "xy"),
+            ("WenQuanYiMicroHei.ttf", "你好", "我的"),
+            ("NotoSansJP-Regular.ttf", "日本", "語文"),
+        ] {
+            let data = font(name);
+            let out = obfuscate(
+                plain,
+                shadow,
+                &data,
+                &FontConfig::default(),
+                &options(false),
+                &mut rng(1),
+            )
+            .unwrap();
+            for (p, s) in plain.chars().zip(shadow.chars()) {
+                assert_same_outline(
+                    &drawn(&out.ttf, s),
+                    &drawn(&data, p),
+                    &format!("{name} {p}"),
+                );
+                assert_eq!(hmtx_of(&out.ttf, s).0, hmtx_of(&data, p).0);
+            }
+        }
+    }
+
+    #[test]
+    fn hardened_subset_changes_outlines_but_not_appearance() {
+        let data = font("KaiGenGothicCN-Regular.ttf");
+        let out = obfuscate(
+            "真好价格",
+            "假的元角",
+            &data,
+            &FontConfig::default(),
+            &options(true),
+            &mut rng(2),
+        )
+        .unwrap();
+        for (p, s) in "真好价格".chars().zip("假的元角".chars()) {
+            let (original, hardened) = (drawn(&data, p), drawn(&out.ttf, s));
+            assert_ne!(points(&original), points(&hardened), "{p} unchanged");
+            let (a, b) = (original.bounding_box(), hardened.bounding_box());
+            for (x, y) in [(a.x0, b.x0), (a.y0, b.y0), (a.x1, b.x1), (a.y1, b.y1)] {
+                assert!((x - y).abs() < 20.0, "{p}: {a:?} vs {b:?}");
+            }
+            let (area_a, area_b) = (original.area().abs(), hardened.area().abs());
+            assert!((area_a - area_b).abs() / area_a < 0.05, "{p}: area");
+            let (advance, lsb) = hmtx_of(&out.ttf, s);
+            assert_eq!(advance, hmtx_of(&data, p).0);
+            assert_eq!(f64::from(lsb), b.x0.round(), "{p}: lsb must equal xMin");
+        }
+    }
+
+    #[test]
+    fn hardened_fonts_differ_per_request_and_hide_identity() {
+        let data = font("KaiGenGothicCN-Regular.ttf");
+        let run = |seed| {
+            obfuscate(
+                "真",
+                "假",
+                &data,
+                &FontConfig::default(),
+                &options(true),
+                &mut rng(seed),
+            )
+            .unwrap()
+            .ttf
+        };
+        let (a, b) = (run(1), run(2));
+        assert_ne!(a, b);
+        let text = String::from_utf8_lossy(&a);
+        assert!(!text.contains("solarhell") && !text.contains("MyAwesomeFont"));
+        let os2 = FontRef::new(&a).unwrap().os2().unwrap();
+        assert_eq!(os2.ach_vend_id(), Tag::new(b"NONE"));
+    }
+
+    #[test]
+    fn subset_tables_follow_source_and_glyphs() {
+        let data = font("MiSans-Regular.ttf");
+        let src = FontRef::new(&data).unwrap();
+        let out = obfuscate(
+            "真好",
+            "假的",
+            &data,
+            &FontConfig::default(),
+            &options(true),
+            &mut rng(3),
+        )
+        .unwrap();
+        let generated = FontRef::new(&out.ttf).unwrap();
+
+        // Vertical metrics come from the source (an all-zero OS/2 clips text on Windows).
+        let (s, g) = (src.os2().unwrap(), generated.os2().unwrap());
+        assert_eq!(g.us_win_ascent(), s.us_win_ascent());
+        assert_eq!(g.us_win_descent(), s.us_win_descent());
+        assert_eq!(g.s_typo_ascender(), s.s_typo_ascender());
+        assert_eq!(
+            g.us_first_char_index(),
+            u16::try_from(u32::from('假')).unwrap()
+        );
+
+        // TrueType outlines require maxp 1.0 (browsers reject 0.5).
+        let maxp = generated.maxp().unwrap();
+        assert!(maxp.max_points().is_some());
+        let glyf = generated.glyf().unwrap();
+        let loca = generated.loca(None).unwrap();
+        let mut real_max = 0;
+        for gid in 0..maxp.num_glyphs() {
+            if let Ok(Some(read_fonts::tables::glyf::Glyph::Simple(g))) =
+                loca.get_glyf(GlyphId::new(gid.into()), &glyf)
+            {
+                real_max = real_max.max(g.num_points());
+            }
+        }
+        assert!(usize::from(maxp.max_points().unwrap()) >= real_max);
+
+        // head/hhea extents cover the glyphs.
+        let head = generated.head().unwrap();
+        let hhea = generated.hhea().unwrap();
+        let b = drawn(&out.ttf, '假').bounding_box();
+        assert!(f64::from(head.y_max()) >= b.y1.floor());
+        assert!(hhea.advance_width_max().to_u16() >= hmtx_of(&out.ttf, '假').0);
+    }
+
+    #[test]
+    fn full_mode_keeps_composites_intact() {
+        let data = font("Roboto-Regular.ttf");
+        let out = obfuscate_full("ab", "xy", &data, &options(false), &mut rng(4)).unwrap();
+        assert_same_outline(&drawn(&out.ttf, 'x'), &drawn(&data, 'a'), "x shows a");
+        // Untouched composite glyphs are copied as they are.
+        for c in "éàüÅ".chars() {
+            assert_same_outline(&drawn(&out.ttf, c), &drawn(&data, c), &c.to_string());
+        }
+    }
+
+    #[test]
+    fn full_mode_composites_using_a_swapped_glyph_keep_their_shape() {
+        // 'é' is built from the 'e' glyph; swapping 'e' must not change 'é'.
+        let data = font("Roboto-Regular.ttf");
+        let out = obfuscate_full("x", "e", &data, &options(false), &mut rng(5)).unwrap();
+        assert_same_outline(&drawn(&out.ttf, 'e'), &drawn(&data, 'x'), "e shows x");
+        for c in "éèêë".chars() {
+            assert_same_outline(&drawn(&out.ttf, c), &drawn(&data, c), &c.to_string());
+        }
+    }
+
+    #[test]
+    fn full_mode_swaps_in_a_composite_glyph() {
+        // The plain glyph is itself a composite.
+        let data = font("Roboto-Regular.ttf");
+        let out = obfuscate_full("é", "x", &data, &options(false), &mut rng(6)).unwrap();
+        assert_same_outline(&drawn(&out.ttf, 'x'), &drawn(&data, 'é'), "x shows é");
+    }
+
+    #[test]
+    fn full_mode_keeps_variations_consistent() {
+        let roboto = font("Roboto-Regular.ttf");
+        let out = obfuscate_full("ab", "xé", &roboto, &options(false), &mut rng(7)).unwrap();
+        for tag in [*b"fvar", *b"gvar", *b"avar", *b"GSUB", *b"fpgm"] {
+            assert!(
+                has_table(&out.ttf, tag),
+                "{}",
+                String::from_utf8_lossy(&tag)
+            );
+        }
+        assert!(!has_table(&out.ttf, *b"HVAR"));
+
+        // At a non-default weight the swapped glyph must vary like the glyph it shows.
+        let bold = |data: &[u8], c: char| {
+            let f = FontRef::new(data).unwrap();
+            let loc = f.axes().location([("wght", 700.0)]);
+            let gid = f.charmap().map(c).unwrap();
+            let mut pen = BoldPen::default();
+            f.outline_glyphs()
+                .get(gid)
+                .unwrap()
+                .draw(
+                    skrifa::outline::DrawSettings::unhinted(
+                        skrifa::instance::Size::unscaled(),
+                        &loc,
+                    ),
+                    &mut pen,
+                )
+                .unwrap();
+            pen.0
+        };
+        assert_eq!(bold(&out.ttf, 'x'), bold(&roboto, 'a'));
+        assert_ne!(bold(&out.ttf, 'x'), bold(&roboto, 'x'));
+        // 'é' (a composite) shows 'b'; the untouched 'c' keeps its own variations.
+        assert_eq!(bold(&out.ttf, 'é'), bold(&roboto, 'b'));
+        assert_eq!(bold(&out.ttf, 'c'), bold(&roboto, 'c'));
+    }
+
+    /// Records drawn coordinates (rounded) for comparisons at a location.
+    #[derive(Default)]
+    struct BoldPen(Vec<(f32, f32)>);
+
+    impl skrifa::outline::OutlinePen for BoldPen {
+        fn move_to(&mut self, x: f32, y: f32) {
+            self.0.push((x.round(), y.round()));
+        }
+        fn line_to(&mut self, x: f32, y: f32) {
+            self.0.push((x.round(), y.round()));
+        }
+        fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+            self.0.push((cx.round(), cy.round()));
+            self.0.push((x.round(), y.round()));
+        }
+        fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, x: f32, y: f32) {
+            self.0.push((x.round(), y.round()));
+        }
+        fn close(&mut self) {}
+    }
+
+    #[test]
+    fn full_mode_drops_stale_tables() {
+        let misans = font("MiSans-Regular.ttf");
+        let out = obfuscate_full("真", "假", &misans, &options(false), &mut rng(8)).unwrap();
+        assert!(!has_table(&out.ttf, *b"DSIG"));
+    }
+
+    #[test]
+    fn full_mode_swaps_vertical_metrics() {
+        let data = font("MiSans-Regular.ttf");
+        let out = obfuscate_full("一", "鬱", &data, &options(false), &mut rng(9)).unwrap();
+        let vmtx = |d: &[u8], c: char| {
+            let f = FontRef::new(d).unwrap();
+            let gid = f.charmap().map(c).unwrap();
+            let v = f.vmtx().unwrap();
+            (v.advance(gid).unwrap(), v.side_bearing(gid).unwrap())
+        };
+        assert_eq!(vmtx(&out.ttf, '鬱'), vmtx(&data, '一'));
+    }
+
+    #[test]
+    fn full_mode_harden_changes_only_swapped_glyphs() {
+        let data = font("KaiGenGothicCN-Regular.ttf");
+        let out = obfuscate_full("真", "假", &data, &options(true), &mut rng(10)).unwrap();
+        assert_ne!(points(&drawn(&out.ttf, '假')), points(&drawn(&data, '真')));
+        assert_same_outline(&drawn(&out.ttf, '好'), &drawn(&data, '好'), "好 untouched");
+        let os2 = FontRef::new(&out.ttf).unwrap().os2().unwrap();
+        assert_eq!(os2.ach_vend_id(), Tag::new(b"NONE"));
+    }
+
+    #[test]
+    fn side_bearings_keep_the_source_values() {
+        for (name, plain, shadow) in [
+            ("KaiGenGothicCN-Regular.ttf", "真好abc9", "假的wxyz"),
+            ("Roboto-Regular.ttf", "abcé9", "vwxyz"),
+            ("WenQuanYiMicroHei.ttf", "你好真", "我的假"),
+        ] {
+            let data = font(name);
+            let out = obfuscate(
+                plain,
+                shadow,
+                &data,
+                &FontConfig::default(),
+                &options(false),
+                &mut rng(13),
+            )
+            .unwrap();
+            for (p, s) in plain.chars().zip(shadow.chars()) {
+                assert_eq!(hmtx_of(&out.ttf, s), hmtx_of(&data, p), "{name} {p}");
+            }
+        }
+    }
+
+    #[test]
+    fn hhea_extents_match_hmtx() {
+        let data = font("Roboto-Regular.ttf");
+        let out = obfuscate_full("é", "x", &data, &options(true), &mut rng(14)).unwrap();
+        let f = FontRef::new(&out.ttf).unwrap();
+        let (hmtx, hhea) = (f.hmtx().unwrap(), f.hhea().unwrap());
+        let (glyf, loca) = (f.glyf().unwrap(), f.loca(None).unwrap());
+        let (mut min_lsb, mut min_rsb) = (i16::MAX, i16::MAX);
+        for gid in (0..u32::from(f.maxp().unwrap().num_glyphs())).map(GlyphId::new) {
+            let Ok(Some(g)) = loca.get_glyf(gid, &glyf) else {
+                continue;
+            };
+            let lsb = hmtx.side_bearing(gid).unwrap();
+            let width = g.x_max() - g.x_min();
+            min_lsb = min_lsb.min(lsb);
+            min_rsb = min_rsb.min(hmtx.advance(gid).unwrap().cast_signed() - lsb - width);
+        }
+        assert_eq!(hhea.min_left_side_bearing().to_i16(), min_lsb);
+        assert_eq!(hhea.min_right_side_bearing().to_i16(), min_rsb);
+    }
+
+    #[test]
+    fn vhea_extents_match_vmtx() {
+        let data = font("MiSans-Regular.ttf");
+        let out = obfuscate_full("真好", "假的", &data, &options(true), &mut rng(15)).unwrap();
+        let f = FontRef::new(&out.ttf).unwrap();
+        let (vmtx, vhea) = (f.vmtx().unwrap(), f.vhea().unwrap());
+        let (glyf, loca) = (f.glyf().unwrap(), f.loca(None).unwrap());
+        let mut min_tsb = i16::MAX;
+        for gid in (0..u32::from(f.maxp().unwrap().num_glyphs())).map(GlyphId::new) {
+            if let Ok(Some(_)) = loca.get_glyf(gid, &glyf) {
+                min_tsb = min_tsb.min(vmtx.side_bearing(gid).unwrap());
+            }
+        }
+        assert_eq!(vhea.min_top_side_bearing().to_i16(), min_tsb);
+    }
+
+    #[test]
+    fn anonymized_full_font_keeps_names_used_by_fvar() {
+        let data = font("Roboto-Regular.ttf");
+        let out = obfuscate_full("a", "x", &data, &options(true), &mut rng(16)).unwrap();
+        let f = FontRef::new(&out.ttf).unwrap();
+        let name = f.name().unwrap();
+        let ids: std::collections::HashSet<u16> = name
+            .name_record()
+            .iter()
+            .map(|r| r.name_id().to_u16())
+            .collect();
+        let fvar = f.fvar().unwrap();
+        for axis in fvar.axes().unwrap() {
+            assert!(
+                ids.contains(&axis.axis_name_id().to_u16()),
+                "axis name missing"
+            );
+        }
+        for instance in fvar.instances().unwrap().iter().flatten() {
+            assert!(
+                ids.contains(&instance.subfamily_name_id.to_u16()),
+                "instance name missing"
+            );
+        }
+        // The family itself is still anonymous.
+        let family = name
+            .name_record()
+            .iter()
+            .find(|r| r.name_id().to_u16() == 1)
+            .map(|r| r.string(name.string_data()).unwrap().to_string())
+            .unwrap();
+        assert_ne!(family, "Roboto");
+    }
+
+    #[test]
+    fn char_limit_is_enforced() {
+        let data = font("KaiGenGothicCN-Regular.ttf");
+        let mut opts = options(false);
+        opts.max_chars = 2;
+        let err = obfuscate(
+            "abc",
+            "xyz",
+            &data,
+            &FontConfig::default(),
+            &opts,
+            &mut rng(11),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ObfuscateError::TooManyChars(2)));
+    }
+
+    #[test]
+    fn plus_mode_never_exceeds_private_use_area() {
+        let data = font("KaiGenGothicCN-Regular.ttf");
+        let src = FontRef::new(&data).unwrap();
+        let text: String = (0x4E00u32..0x9FFF)
+            .filter_map(char::from_u32)
+            .filter(|&c| src.charmap().map(c).is_some())
+            .take(PUA_SIZE + 1)
+            .collect();
+        let mut opts = options(false);
+        opts.max_chars = 100_000;
+        let err =
+            obfuscate_plus(&text, &data, &FontConfig::default(), &opts, &mut rng(12)).unwrap_err();
+        assert!(matches!(err, ObfuscateError::TooManyChars(PUA_SIZE)));
     }
 }
