@@ -3,7 +3,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use crate::core::FontFiles;
+use font_obfuscator::FontFiles;
 
 #[derive(Deserialize)]
 pub struct EncryptRequest {

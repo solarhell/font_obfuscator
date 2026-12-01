@@ -12,7 +12,7 @@ use skrifa::outline::{DrawSettings, OutlineGlyphCollection, OutlinePen};
 use skrifa::raw::types::GlyphId;
 use write_fonts::tables::glyf::{Bbox, SimpleGlyph};
 
-use crate::core::ObfuscateError;
+use crate::error::ObfuscateError;
 
 /// Collects skrifa drawing commands into a [`BezPath`].
 #[derive(Default)]

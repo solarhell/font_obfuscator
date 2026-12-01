@@ -10,14 +10,24 @@
 font-obfuscator-rs/
 ├── Cargo.toml
 ├── src/
-│   ├── main.rs          # 入口 + axum Web 服务
-│   ├── config.rs        # 配置（环境变量 / 默认值）
-│   ├── core.rs          # 入口：obfuscate / obfuscate_plus / obfuscate_full，校验与输出编码
+│   ├── lib.rs           # 库入口：Obfuscator、Options、FontFiles、ObfuscateError
+│   ├── obfuscator.rs    # Obfuscator：输入校验、选字形、三种模式、输出编码
+│   ├── error.rs         # ObfuscateError（区分请求错误与服务端故障）
+│   ├── font_config.rs   # 写入字体的名称信息（含加固时的随机名称）
+│   ├── text.rs          # 输入检查（空格、emoji、去重）
 │   ├── outline.rs       # skrifa 读取轮廓（展开组合字形）→ glyf 简单字形
 │   ├── harden.rs        # 防指纹加固：拆段、换起点、打乱、微仿射、点抖动
-│   ├── assemble.rs      # 字体组装：子集字体 / 全量字体（按字节复制、gvar/vmtx 重建）
-│   ├── utils.rs         # 工具函数（校验、去重、base64）
+│   ├── assemble/        # 字体组装
+│   │   ├── mod.rs       #   公共类型、度量极值
+│   │   ├── subset.rs    #   子集字体
+│   │   ├── full.rs      #   完整字体（按字节复制、组合字形依赖、vmtx/vhea）
+│   │   ├── names.rs     #   name 表
+│   │   └── gvar.rs      #   可变字体 gvar 按字形重建
+│   ├── main.rs          # 服务入口：读配置、加载字体、启动与优雅退出
+│   ├── server.rs        # HTTP 路由、处理函数、并发许可
+│   ├── config.rs        # 环境变量配置
 │   └── model.rs         # API 请求/响应结构体
+├── tests/               # 集成测试（只通过库的公开 API）
 ├── base-font/           # -> ../base-font 符号链接
 │   └── KaiGenGothicCN-Regular.ttf
 └── output/              # 临时文件输出目录（运行时创建）
