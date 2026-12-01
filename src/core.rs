@@ -10,12 +10,11 @@ use read_fonts::{FontRef, TableProvider};
 use skrifa::MetadataProvider;
 use skrifa::charmap::Charmap;
 use skrifa::outline::OutlineGlyphCollection;
-use write_fonts::tables::glyf::SimpleGlyph;
 
-use crate::assemble::{self, GlyphSource, Identity, NewGlyph, Replacement};
+use crate::assemble::{self, GlyphSource, Identity, NewGlyph, OutlineGlyph, Replacement};
 use crate::config::FontConfig;
 use crate::harden::harden_path;
-use crate::outline::{glyph_path, to_simple_glyph};
+use crate::outline::{glyph_bbox, glyph_path, to_simple_glyph};
 use crate::utils::{deduplicate_str, str_has_emoji, str_has_whitespace};
 
 /// First code point of the Unicode Private Use Area used by `obfuscate_plus`.
@@ -178,18 +177,29 @@ impl<'a> Source<'a> {
     }
 
     /// The outline of `gid` as a simple glyph, optionally hardened.
+    ///
+    /// The left side bearing keeps the source's offset from `xMin` (zero in
+    /// most fonts), so an unhardened glyph gets exactly the source value.
     fn glyph<R: Rng + ?Sized>(
         &self,
         gid: GlyphId,
         harden: bool,
         rng: &mut R,
-    ) -> Result<SimpleGlyph, ObfuscateError> {
+    ) -> Result<OutlineGlyph, ObfuscateError> {
         let path = glyph_path(&self.outlines, gid)?;
-        if harden {
-            to_simple_glyph(&harden_path(&path, self.units_per_em, rng))
+        let original = to_simple_glyph(&path)?;
+        let source_lsb = self.hmtx.side_bearing(gid).unwrap_or(0);
+        let offset =
+            glyph_bbox(&original).map_or(0, |b| i32::from(source_lsb) - i32::from(b.x_min));
+        let glyph = if harden {
+            to_simple_glyph(&harden_path(&path, self.units_per_em, rng))?
         } else {
-            to_simple_glyph(&path)
-        }
+            original
+        };
+        let lsb = glyph_bbox(&glyph).map_or(source_lsb, |b| {
+            i16::try_from(i32::from(b.x_min) + offset).unwrap_or(b.x_min)
+        });
+        Ok(OutlineGlyph { glyph, lsb })
     }
 }
 
@@ -208,13 +218,13 @@ fn subset_font<R: Rng + ?Sized>(
     }
     let mut glyphs = Vec::with_capacity(entries.len() + 1);
     glyphs.push(NewGlyph {
-        glyph: src.glyph(GlyphId::NOTDEF, false, rng)?,
+        outline: src.glyph(GlyphId::NOTDEF, false, rng)?,
         advance: src.advance(GlyphId::NOTDEF),
     });
     let mut mappings = Vec::with_capacity(entries.len());
     for (i, &(c, gid)) in entries.iter().enumerate() {
         glyphs.push(NewGlyph {
-            glyph: src.glyph(gid, harden, rng)?,
+            outline: src.glyph(gid, harden, rng)?,
             advance: src.advance(gid),
         });
         let new_gid = u32::try_from(i + 1).map_err(|_| ObfuscateError::TooManyGlyphs)?;
@@ -1426,8 +1436,22 @@ mod output_tests {
             .collect()
     }
 
+    fn commands(path: &BezPath) -> Vec<char> {
+        path.elements()
+            .iter()
+            .map(|el| match el {
+                PathEl::MoveTo(_) => 'M',
+                PathEl::LineTo(_) => 'L',
+                PathEl::QuadTo(..) => 'Q',
+                PathEl::CurveTo(..) => 'C',
+                PathEl::ClosePath => 'Z',
+            })
+            .collect()
+    }
+
     /// Same drawing commands with coordinates equal up to integer rounding.
     fn assert_same_outline(a: &BezPath, b: &BezPath, what: &str) {
+        assert_eq!(commands(a), commands(b), "{what}: commands");
         let (pa, pb) = (points(a), points(b));
         assert_eq!(pa.len(), pb.len(), "{what}: point count");
         for (x, y) in pa.iter().zip(&pb) {
@@ -1697,6 +1721,100 @@ mod output_tests {
         assert_same_outline(&drawn(&out.ttf, '好'), &drawn(&data, '好'), "好 untouched");
         let os2 = FontRef::new(&out.ttf).unwrap().os2().unwrap();
         assert_eq!(os2.ach_vend_id(), Tag::new(b"NONE"));
+    }
+
+    #[test]
+    fn side_bearings_keep_the_source_values() {
+        for (name, plain, shadow) in [
+            ("KaiGenGothicCN-Regular.ttf", "真好abc9", "假的wxyz"),
+            ("Roboto-Regular.ttf", "abcé9", "vwxyz"),
+            ("WenQuanYiMicroHei.ttf", "你好真", "我的假"),
+        ] {
+            let data = font(name);
+            let out = obfuscate(
+                plain,
+                shadow,
+                &data,
+                &FontConfig::default(),
+                &options(false),
+                &mut rng(13),
+            )
+            .unwrap();
+            for (p, s) in plain.chars().zip(shadow.chars()) {
+                assert_eq!(hmtx_of(&out.ttf, s), hmtx_of(&data, p), "{name} {p}");
+            }
+        }
+    }
+
+    #[test]
+    fn hhea_extents_match_hmtx() {
+        let data = font("Roboto-Regular.ttf");
+        let out = obfuscate_full("é", "x", &data, &options(true), &mut rng(14)).unwrap();
+        let f = FontRef::new(&out.ttf).unwrap();
+        let (hmtx, hhea) = (f.hmtx().unwrap(), f.hhea().unwrap());
+        let (glyf, loca) = (f.glyf().unwrap(), f.loca(None).unwrap());
+        let (mut min_lsb, mut min_rsb) = (i16::MAX, i16::MAX);
+        for gid in (0..u32::from(f.maxp().unwrap().num_glyphs())).map(GlyphId::new) {
+            let Ok(Some(g)) = loca.get_glyf(gid, &glyf) else {
+                continue;
+            };
+            let lsb = hmtx.side_bearing(gid).unwrap();
+            let width = g.x_max() - g.x_min();
+            min_lsb = min_lsb.min(lsb);
+            min_rsb = min_rsb.min(hmtx.advance(gid).unwrap().cast_signed() - lsb - width);
+        }
+        assert_eq!(hhea.min_left_side_bearing().to_i16(), min_lsb);
+        assert_eq!(hhea.min_right_side_bearing().to_i16(), min_rsb);
+    }
+
+    #[test]
+    fn vhea_extents_match_vmtx() {
+        let data = font("MiSans-Regular.ttf");
+        let out = obfuscate_full("真好", "假的", &data, &options(true), &mut rng(15)).unwrap();
+        let f = FontRef::new(&out.ttf).unwrap();
+        let (vmtx, vhea) = (f.vmtx().unwrap(), f.vhea().unwrap());
+        let (glyf, loca) = (f.glyf().unwrap(), f.loca(None).unwrap());
+        let mut min_tsb = i16::MAX;
+        for gid in (0..u32::from(f.maxp().unwrap().num_glyphs())).map(GlyphId::new) {
+            if let Ok(Some(_)) = loca.get_glyf(gid, &glyf) {
+                min_tsb = min_tsb.min(vmtx.side_bearing(gid).unwrap());
+            }
+        }
+        assert_eq!(vhea.min_top_side_bearing().to_i16(), min_tsb);
+    }
+
+    #[test]
+    fn anonymized_full_font_keeps_names_used_by_fvar() {
+        let data = font("Roboto-Regular.ttf");
+        let out = obfuscate_full("a", "x", &data, &options(true), &mut rng(16)).unwrap();
+        let f = FontRef::new(&out.ttf).unwrap();
+        let name = f.name().unwrap();
+        let ids: std::collections::HashSet<u16> = name
+            .name_record()
+            .iter()
+            .map(|r| r.name_id().to_u16())
+            .collect();
+        let fvar = f.fvar().unwrap();
+        for axis in fvar.axes().unwrap() {
+            assert!(
+                ids.contains(&axis.axis_name_id().to_u16()),
+                "axis name missing"
+            );
+        }
+        for instance in fvar.instances().unwrap().iter().flatten() {
+            assert!(
+                ids.contains(&instance.subfamily_name_id.to_u16()),
+                "instance name missing"
+            );
+        }
+        // The family itself is still anonymous.
+        let family = name
+            .name_record()
+            .iter()
+            .find(|r| r.name_id().to_u16() == 1)
+            .map(|r| r.string(name.string_data()).unwrap().to_string())
+            .unwrap();
+        assert_ne!(family, "Roboto");
     }
 
     #[test]

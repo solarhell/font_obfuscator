@@ -57,6 +57,8 @@ pub struct AppConfig {
 
 /// Default for `MAX_CHARS`.
 pub const DEFAULT_MAX_CHARS: usize = 3000;
+/// Upper bound for `MAX_CONCURRENCY`.
+pub const MAX_CONCURRENCY_LIMIT: usize = 1024;
 
 impl AppConfig {
     pub fn from_env() -> Self {
@@ -71,7 +73,8 @@ impl AppConfig {
                 .unwrap_or(DEFAULT_MAX_CHARS),
             max_concurrency: parse_env("MAX_CONCURRENCY")
                 .filter(|&n| n > 0)
-                .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from)),
+                .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
+                .min(MAX_CONCURRENCY_LIMIT),
         }
     }
 }

@@ -51,9 +51,15 @@ pub struct Identity<'a> {
     pub anonymize: bool,
 }
 
+/// A rebuilt glyph outline and the left side bearing to write for it.
+pub struct OutlineGlyph {
+    pub glyph: SimpleGlyph,
+    pub lsb: i16,
+}
+
 /// A glyph of a subset font.
 pub struct NewGlyph {
-    pub glyph: SimpleGlyph,
+    pub outline: OutlineGlyph,
     pub advance: u16,
 }
 
@@ -63,7 +69,7 @@ pub enum GlyphSource {
     /// references stay intact).
     Raw(GlyphId),
     /// Use a newly built outline.
-    Outline(SimpleGlyph),
+    Outline(OutlineGlyph),
 }
 
 /// A replaced glyph of a full font.
@@ -92,12 +98,13 @@ struct Extents {
 }
 
 impl Extents {
-    fn add(&mut self, advance: u16, bbox: Option<Bbox>) {
+    /// Adds a glyph with its advance, the side bearing written to `hmtx`
+    /// and its bounding box (`None` for glyphs without contours).
+    fn add(&mut self, advance: u16, lsb: i16, bbox: Option<Bbox>) {
         self.advance_max = self.advance_max.max(advance);
         let Some(b) = bbox else { return };
         self.bbox = Some(self.bbox.map_or(b, |acc| acc.union(b)));
         let width = i32::from(b.x_max) - i32::from(b.x_min);
-        let lsb = b.x_min;
         let rsb = clamp_i16(i32::from(advance) - i32::from(lsb) - width);
         let extent = clamp_i16(i32::from(lsb) + width);
         self.min_lsb = Some(self.min_lsb.map_or(lsb, |v| v.min(lsb)));
@@ -143,14 +150,14 @@ pub fn build_subset(
     let mut extents = Extents::default();
     let (mut max_points, mut max_contours) = (0usize, 0usize);
     for g in glyphs {
-        glyf_builder.add_glyph(&g.glyph).map_err(build_err)?;
-        let bbox = glyph_bbox(&g.glyph);
+        let glyph = &g.outline.glyph;
+        glyf_builder.add_glyph(glyph).map_err(build_err)?;
         h_metrics.push(LongMetric {
             advance: g.advance,
-            side_bearing: bbox.map_or(0, |b| b.x_min),
+            side_bearing: g.outline.lsb,
         });
-        extents.add(g.advance, bbox);
-        let (points, contours) = glyph_point_stats(&g.glyph);
+        extents.add(g.advance, g.outline.lsb, glyph_bbox(glyph));
+        let (points, contours) = glyph_point_stats(glyph);
         max_points = max_points.max(points);
         max_contours = max_contours.max(contours);
     }
@@ -250,6 +257,36 @@ fn post_without_names(src: &FontRef) -> Result<Post, ObfuscateError> {
 /// A Windows/Unicode `name` table built from the configured names. Empty
 /// values are omitted.
 pub fn name_table(config: &FontConfig) -> Name {
+    Name::new(name_records(config).collect())
+}
+
+/// The configured names plus the source's records with IDs ≥ 256. Those are
+/// referenced by `fvar` (axis and instance names) and `STAT`, which a full
+/// font keeps; they hold generic labels such as "Weight" or "Bold".
+fn name_table_keeping_references(
+    src: &FontRef,
+    config: &FontConfig,
+) -> Result<Name, ObfuscateError> {
+    let name = src.name().map_err(read_err)?;
+    let data = name.string_data();
+    let referenced = name.name_record().iter().filter_map(|r| {
+        // Unicode and Windows platforms; Macintosh encodings are legacy.
+        if r.name_id().to_u16() < 256 || !matches!(r.platform_id(), 0 | 3) {
+            return None;
+        }
+        let value: String = r.string(data).ok()?.chars().collect();
+        Some(NameRecord::new(
+            r.platform_id(),
+            r.encoding_id(),
+            r.language_id(),
+            r.name_id(),
+            value.into(),
+        ))
+    });
+    Ok(Name::new(name_records(config).chain(referenced).collect()))
+}
+
+fn name_records(config: &FontConfig) -> impl Iterator<Item = NameRecord> + '_ {
     let ps_name = format!("{}-{}", config.family_name, config.style_name);
     let full_name = format!("{} {}", config.family_name, config.style_name);
     let entries: [(u16, &str); 8] = [
@@ -262,10 +299,10 @@ pub fn name_table(config: &FontConfig) -> Name {
         (6, &ps_name),
         (11, &config.vendor_url),
     ];
-    let records = entries
-        .iter()
+    entries
+        .into_iter()
         .filter(|(_, value)| !value.is_empty())
-        .map(|&(name_id, value)| {
+        .map(|(name_id, value)| {
             NameRecord::new(
                 3,      // platformID: Windows
                 1,      // encodingID: Unicode BMP
@@ -274,8 +311,8 @@ pub fn name_table(config: &FontConfig) -> Name {
                 value.to_string().into(),
             )
         })
-        .collect();
-    Name::new(records)
+        .collect::<Vec<_>>()
+        .into_iter()
 }
 
 /// Raw access to the source `glyf` data.
@@ -370,7 +407,7 @@ pub fn build_full(
     let mut glyf = Vec::with_capacity(source.glyf.len());
     let mut loca = Vec::with_capacity((usize::from(num_glyphs) + 1) * 4);
     let mut h_metrics = Vec::with_capacity(usize::from(num_glyphs));
-    let mut new_bboxes = HashMap::new();
+    let mut bboxes = Vec::with_capacity(usize::from(num_glyphs));
     let mut extents = Extents::default();
     let (mut max_points, mut max_contours) = (0usize, 0usize);
 
@@ -382,20 +419,18 @@ pub fn build_full(
                 metrics_from,
             }) => (source.bytes(*from)?.to_vec(), *metrics_from, None),
             Some(Replacement {
-                source: GlyphSource::Outline(glyph),
+                source: GlyphSource::Outline(outline),
                 metrics_from,
             }) => {
-                let bbox = glyph_bbox(glyph);
-                let (points, contours) = glyph_point_stats(glyph);
+                let (points, contours) = glyph_point_stats(&outline.glyph);
                 max_points = max_points.max(points);
                 max_contours = max_contours.max(contours);
-                new_bboxes.insert(gid, bbox);
-                let bytes = if bbox.is_some() {
-                    write_fonts::dump_table(glyph).map_err(build_err)?
+                let bytes = if glyph_bbox(&outline.glyph).is_some() {
+                    write_fonts::dump_table(&outline.glyph).map_err(build_err)?
                 } else {
                     Vec::new()
                 };
-                (bytes, *metrics_from, Some(bbox.map_or(0, |b| b.x_min)))
+                (bytes, *metrics_from, Some(outline.lsb))
             }
         };
         let advance = hmtx.advance(metrics_from).unwrap_or(0);
@@ -404,7 +439,9 @@ pub fn build_full(
             advance,
             side_bearing: lsb,
         });
-        extents.add(advance, raw_bbox(&bytes));
+        let bbox = raw_bbox(&bytes);
+        extents.add(advance, lsb, bbox);
+        bboxes.push(bbox);
 
         loca.extend_from_slice(&u32::try_from(glyf.len()).map_err(build_err)?.to_be_bytes());
         glyf.extend_from_slice(&bytes);
@@ -429,7 +466,7 @@ pub fn build_full(
         .map_err(build_err)?;
     builder.add_table(&hhea).map_err(build_err)?;
     builder.add_table(&maxp).map_err(build_err)?;
-    add_vertical_metrics(&mut builder, src, &source, replacements, &new_bboxes)?;
+    add_vertical_metrics(&mut builder, src, &source, replacements, &bboxes)?;
     if let Some(gvar) = src.table_data(Tag::new(b"gvar")) {
         let variation_source = |gid: GlyphId| match replacements.get(&gid) {
             None => Some(gid),
@@ -453,7 +490,7 @@ pub fn build_full(
         head.created = LongDateTime::new(0);
         head.modified = LongDateTime::new(0);
         builder
-            .add_table(&name_table(identity.names))
+            .add_table(&name_table_keeping_references(src, identity.names)?)
             .map_err(build_err)?;
         builder
             .add_table(&post_without_names(src)?)
@@ -477,26 +514,33 @@ pub fn build_full(
 }
 
 /// Rebuilds `vmtx`/`vhea` (if present) so replaced glyphs carry the vertical
-/// metrics of the glyph they now show.
+/// metrics of the glyph they now show. `bboxes` are the final glyph bounds.
 fn add_vertical_metrics(
     builder: &mut FontBuilder,
     src: &FontRef,
     source: &SourceGlyphs,
     replacements: &HashMap<GlyphId, Replacement>,
-    new_bboxes: &HashMap<GlyphId, Option<Bbox>>,
+    bboxes: &[Option<Bbox>],
 ) -> Result<(), ObfuscateError> {
     let (Ok(vmtx), Ok(vhea)) = (src.vmtx(), src.vhea()) else {
         return Ok(());
     };
     let num_glyphs = src.maxp().map_err(read_err)?.num_glyphs();
     let mut metrics = Vec::with_capacity(usize::from(num_glyphs));
-    for gid in (0..u32::from(num_glyphs)).map(GlyphId::new) {
-        let from = replacements.get(&gid).map_or(gid, |r| r.metrics_from);
+    let mut advance_max = 0u16;
+    let (mut min_tsb, mut min_bsb, mut y_max_extent) = (None::<i16>, None::<i16>, None::<i16>);
+    for (gid, bbox) in (0..u32::from(num_glyphs)).map(GlyphId::new).zip(bboxes) {
+        let replacement = replacements.get(&gid);
+        let from = replacement.map_or(gid, |r| r.metrics_from);
         let advance = vmtx.advance(from).unwrap_or(0);
         let mut tsb = vmtx.side_bearing(from).unwrap_or(0);
         // The top side bearing is measured from the vertical origin to yMax;
-        // keep the origin fixed when the outline's yMax changed.
-        if let Some(Some(new)) = new_bboxes.get(&gid)
+        // keep the origin fixed when a rebuilt outline's yMax changed.
+        if let Some(Replacement {
+            source: GlyphSource::Outline(_),
+            ..
+        }) = replacement
+            && let Some(new) = bbox
             && let Some(old) = raw_bbox(source.bytes(from)?)
         {
             tsb = clamp_i16(i32::from(tsb) + i32::from(old.y_max) - i32::from(new.y_max));
@@ -505,9 +549,23 @@ fn add_vertical_metrics(
             advance,
             side_bearing: tsb,
         });
+
+        advance_max = advance_max.max(advance);
+        if let Some(b) = bbox {
+            let height = i32::from(b.y_max) - i32::from(b.y_min);
+            let bsb = clamp_i16(i32::from(advance) - i32::from(tsb) - height);
+            let extent = clamp_i16(i32::from(tsb) + height);
+            min_tsb = Some(min_tsb.map_or(tsb, |v| v.min(tsb)));
+            min_bsb = Some(min_bsb.map_or(bsb, |v| v.min(bsb)));
+            y_max_extent = Some(y_max_extent.map_or(extent, |v| v.max(extent)));
+        }
     }
     let mut vhea: Vhea = vhea.to_owned_table();
     vhea.number_of_long_ver_metrics = num_glyphs;
+    vhea.advance_height_max = advance_max.into();
+    vhea.min_top_side_bearing = min_tsb.unwrap_or(0).into();
+    vhea.min_bottom_side_bearing = min_bsb.unwrap_or(0).into();
+    vhea.y_max_extent = y_max_extent.unwrap_or(0).into();
     builder.add_table(&vhea).map_err(build_err)?;
     builder
         .add_table(&Vmtx::new(metrics, vec![]))

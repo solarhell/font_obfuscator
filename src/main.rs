@@ -30,13 +30,13 @@ struct AppState {
     config: AppConfig,
     font_data: Arc<[u8]>,
     /// Font generation is CPU-bound; this bounds how many run at once.
-    jobs: Semaphore,
+    jobs: Arc<Semaphore>,
 }
 
 impl AppState {
     fn new(config: AppConfig, font_data: Vec<u8>) -> Self {
         Self {
-            jobs: Semaphore::new(config.max_concurrency),
+            jobs: Arc::new(Semaphore::new(config.max_concurrency)),
             font_data: font_data.into(),
             config,
         }
@@ -120,6 +120,10 @@ async fn index() -> &'static str {
 
 /// Runs a font job on the blocking pool, bounded by the job semaphore.
 ///
+/// The permit moves into the blocking task: if the client disconnects, the
+/// request future is dropped but the job keeps running, and it must keep
+/// counting against the limit until it finishes.
+///
 /// Obfuscation errors are returned with HTTP 200 and `message: "error"`, as
 /// the API always has; only unexpected failures use HTTP 500.
 async fn run_job<T, F>(state: &AppState, job: F) -> Response
@@ -127,10 +131,14 @@ where
     T: Serialize + Send + 'static,
     F: FnOnce() -> Result<T, ObfuscateError> + Send + 'static,
 {
-    let Ok(_permit) = state.jobs.acquire().await else {
+    let Ok(permit) = Arc::clone(&state.jobs).acquire_owned().await else {
         return internal_error();
     };
-    match tokio::task::spawn_blocking(job).await {
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        job()
+    });
+    match task.await {
         Ok(Ok(data)) => Json(success_response(data)).into_response(),
         Ok(Err(e)) => Json(error_response::<()>(&e.to_string())).into_response(),
         Err(e) => {
@@ -323,6 +331,24 @@ mod tests {
                 .values()
                 .all(|v| v.as_str().unwrap().starts_with("&#x"))
         );
+    }
+
+    #[tokio::test]
+    async fn permit_is_held_until_the_job_finishes_even_if_the_request_is_dropped() {
+        let mut config = AppConfig::from_env();
+        config.max_concurrency = 1;
+        let state = AppState::new(config, Vec::new());
+        let job = || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            Ok(())
+        };
+        // The client goes away while the job is running.
+        let dropped =
+            tokio::time::timeout(std::time::Duration::from_millis(100), run_job(&state, job)).await;
+        assert!(dropped.is_err());
+        assert_eq!(state.jobs.available_permits(), 0);
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        assert_eq!(state.jobs.available_permits(), 1);
     }
 
     #[tokio::test]
