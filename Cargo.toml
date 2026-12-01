@@ -7,9 +7,9 @@ rust-version = "1.95"
 [dependencies]
 axum = "0.8.9"
 base64 = "0.23.1"
-font-types = "0.11.3"
+font-types = "0.12.7"
 rand = "0.10.1"
-read-fonts = "0.39.2"
+read-fonts = "0.47.0"
 serde = {
     version = "1.0.228",
     features = ["derive"],
@@ -34,7 +34,7 @@ uuid = {
     version = "1.23.1",
     features = ["v7"],
 }
-write-fonts = "0.48.1"
+write-fonts = "0.56.0"
 
 [dev-dependencies]
 tempfile = "3"
