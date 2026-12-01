@@ -49,6 +49,17 @@ fn validate_base_font(font_data: &[u8]) -> Result<(), ObfuscateError> {
     if src.font.glyf().is_err() || src.font.loca(None).is_err() {
         return Err(ObfuscateError::UnsupportedOutline);
     }
+    // Every mode parses these; a damaged table must fail here, not per request.
+    let read = |e: skrifa::raw::ReadError| ObfuscateError::FontRead(e.to_string());
+    let font = &src.font;
+    font.head().map_err(read)?;
+    font.hhea().map_err(read)?;
+    font.hmtx().map_err(read)?;
+    font.maxp().map_err(read)?;
+    font.cmap().map_err(read)?;
+    font.os2().map_err(read)?;
+    font.post().map_err(read)?;
+    font.name().map_err(read)?;
     let Some((_, gid)) = src
         .charmap
         .mappings()
@@ -361,6 +372,20 @@ impl Obfuscator {
         let src = Source::new(&self.font)?;
         let plain_gids = src.gids(&plain)?;
         let shadow_gids = src.gids(&shadow)?;
+
+        // Two shadow characters drawn by the same glyph can only show one shape.
+        let mut shown: HashMap<GlyphId, (char, GlyphId)> = HashMap::new();
+        for ((&c, &shadow_gid), &plain_gid) in shadow.iter().zip(&shadow_gids).zip(&plain_gids) {
+            match shown.get(&shadow_gid) {
+                Some(&(other, other_plain)) if other_plain != plain_gid => {
+                    return Err(ObfuscateError::SharedShadowGlyph(other, c));
+                }
+                Some(_) => {}
+                None => {
+                    shown.insert(shadow_gid, (c, plain_gid));
+                }
+            }
+        }
 
         // (shadow glyph, glyph whose shape it should show), in input order so
         // the random draws (and thus a seeded result) do not depend on hash

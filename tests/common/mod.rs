@@ -152,6 +152,16 @@ pub fn name_ids(data: &[u8]) -> Vec<u16> {
         .collect()
 }
 
+/// The first string for a name ID.
+pub fn name_string(data: &[u8], id: u16) -> Option<String> {
+    let name = parse(data).name().unwrap();
+    name.name_record()
+        .iter()
+        .find(|r| r.name_id().to_u16() == id)
+        .and_then(|r| r.string(name.string_data()).ok())
+        .map(|s| s.to_string())
+}
+
 pub fn family_name(data: &[u8]) -> String {
     let name = parse(data).name().unwrap();
     name.name_record()

@@ -67,12 +67,12 @@ async fn index() -> &'static str {
 /// Invalid requests are answered with HTTP 200 and `message: "error"`, as the
 /// API always has. Server-side failures (base font, font generation, panics)
 /// are logged and answered with HTTP 500.
-async fn run_job<T, F>(state: &AppState, job: F) -> Response
+async fn run_job<T, F>(jobs: &Arc<Semaphore>, job: F) -> Response
 where
     T: Serialize + Send + 'static,
     F: FnOnce() -> Result<T, ObfuscateError> + Send + 'static,
 {
-    let Ok(permit) = Arc::clone(&state.jobs).acquire_owned().await else {
+    let Ok(permit) = Arc::clone(jobs).acquire_owned().await else {
         return internal_error();
     };
     let task = tokio::task::spawn_blocking(move || {
@@ -110,7 +110,7 @@ fn internal_error() -> Response {
 async fn encrypt(State(state): State<Arc<AppState>>, Json(req): Json<EncryptRequest>) -> Response {
     let options = state.options(req.only_ttf, req.harden);
     let obfuscator = state.obfuscator.clone();
-    run_job(&state, move || {
+    run_job(&state.jobs, move || {
         let mut rng = rand::rng();
         let files = if req.keep_all {
             obfuscator.obfuscate_full(&req.plaintext, &req.shadowtext, &options, &mut rng)
@@ -130,7 +130,7 @@ async fn encrypt_plus(
 ) -> Response {
     let options = state.options(req.only_ttf, req.harden);
     let obfuscator = state.obfuscator.clone();
-    run_job(&state, move || {
+    run_job(&state.jobs, move || {
         let out = obfuscator.obfuscate_plus(&req.plaintext, &options, &mut rand::rng())?;
         Ok(EncryptPlusResponse {
             base64ed: base64ed(&out.files),
@@ -278,22 +278,35 @@ mod tests {
 
     #[tokio::test]
     async fn permit_is_held_until_the_job_finishes_even_if_the_request_is_dropped() {
-        let config = AppConfig {
-            max_concurrency: 1,
-            ..AppConfig::default()
-        };
-        let state = state(&config);
-        let job = || {
-            std::thread::sleep(std::time::Duration::from_millis(400));
+        let jobs = Arc::new(Semaphore::new(1));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let job = move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
             Ok(())
         };
-        // The client goes away while the job is running.
-        let dropped =
-            tokio::time::timeout(std::time::Duration::from_millis(100), run_job(&state, job)).await;
-        assert!(dropped.is_err());
-        assert_eq!(state.jobs.available_permits(), 0);
-        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-        assert_eq!(state.jobs.available_permits(), 1);
+        {
+            let request = run_job(&jobs, job);
+            tokio::pin!(request);
+            // Wait until the job is running on the blocking pool.
+            tokio::select! {
+                _ = &mut request => panic!("job finished before it was released"),
+                started = started_rx => started.unwrap(),
+            }
+            // `request` is dropped here, as when the client disconnects.
+        }
+        assert_eq!(
+            jobs.available_permits(),
+            0,
+            "a running job keeps its permit"
+        );
+
+        release_tx.send(()).unwrap();
+        let permit = tokio::time::timeout(std::time::Duration::from_secs(10), jobs.acquire())
+            .await
+            .expect("permit returned once the job finished");
+        drop(permit);
     }
 
     #[tokio::test]

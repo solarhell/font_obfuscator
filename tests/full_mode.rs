@@ -3,6 +3,7 @@
 mod common;
 
 use common::*;
+use font_obfuscator::{FontConfig, ObfuscateError, Obfuscator};
 use skrifa::MetadataProvider;
 use skrifa::raw::TableProvider;
 use skrifa::raw::types::{GlyphId, Tag};
@@ -173,12 +174,129 @@ fn a_seed_reproduces_the_same_font() {
 
 #[test]
 fn unhardened_full_fonts_carry_the_configured_names() {
-    let (_, ttf) = full("Roboto-Regular.ttf", "a", "x", false);
-    assert_eq!(family_name(&ttf), "MyAwesomeFont");
-    let ids = name_ids(&ttf);
-    for axis in parse(&ttf).fvar().unwrap().axes().unwrap() {
-        assert!(ids.contains(&axis.axis_name_id().to_u16()), "axis name");
+    let data = font("Roboto-Regular.ttf");
+    let names = FontConfig {
+        family_name: "Custom Family".into(),
+        ..FontConfig::default()
+    };
+    let out = Obfuscator::new(data, names)
+        .unwrap()
+        .obfuscate_full("a", "x", &plain(true), &mut rng(1))
+        .unwrap();
+    assert_eq!(family_name(&out.ttf), "Custom Family");
+    assert_eq!(
+        name_string(&out.ttf, 6).as_deref(),
+        Some("CustomFamily-Regular")
+    );
+}
+
+/// Name IDs referenced by `fvar` and `STAT`.
+fn referenced_ids(data: &[u8]) -> Vec<u16> {
+    let f = parse(data);
+    let mut ids = Vec::new();
+    if let Ok(fvar) = f.fvar() {
+        ids.extend(
+            fvar.axes()
+                .unwrap()
+                .iter()
+                .map(|a| a.axis_name_id().to_u16()),
+        );
+        for i in fvar.instances().unwrap().iter().flatten() {
+            ids.push(i.subfamily_name_id.to_u16());
+            ids.extend(
+                i.post_script_name_id
+                    .map(skrifa::raw::types::NameId::to_u16),
+            );
+        }
     }
+    if let Ok(stat) = f.stat() {
+        ids.extend(
+            stat.design_axes()
+                .unwrap()
+                .iter()
+                .map(|a| a.axis_name_id().to_u16()),
+        );
+        if let Some(Ok(values)) = stat.offset_to_axis_values() {
+            ids.extend(
+                values
+                    .axis_values()
+                    .iter()
+                    .flatten()
+                    .map(|v| v.value_name_id().to_u16()),
+            );
+        }
+        ids.extend(
+            stat.elided_fallback_name_id()
+                .map(skrifa::raw::types::NameId::to_u16),
+        );
+    }
+    ids
+}
+
+#[test]
+fn names_referenced_by_kept_tables_resolve_and_hide_the_base_family() {
+    for name in [
+        "Roboto-Regular.ttf",
+        "NotoSansJP-Regular.ttf",
+        "NotoSansKR-Regular.ttf",
+    ] {
+        let data = font(name);
+        let base_family = family_name(&data);
+        let o = obfuscator(&data);
+        for opts in [plain(true), hardened(true)] {
+            let what = format!("{name} harden={}", opts.harden);
+            let ttf = o.obfuscate_full("a", "x", &opts, &mut rng(1)).unwrap().ttf;
+            let ids = name_ids(&ttf);
+            let referenced = referenced_ids(&ttf);
+            assert!(
+                !referenced.is_empty(),
+                "{what}: variable font without references"
+            );
+            for id in referenced {
+                assert!(
+                    ids.contains(&id),
+                    "{what}: name ID {id} referenced but missing"
+                );
+            }
+            for id in ids {
+                let value = name_string(&ttf, id).unwrap_or_default();
+                for family in [base_family.clone(), base_family.replace(' ', "")] {
+                    assert!(
+                        !value.contains(&family),
+                        "{what}: ID {id} {value:?} leaks {family:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn shadow_characters_sharing_a_glyph_are_rejected() {
+    // Find two characters the base font draws with the same glyph.
+    let data = font("KaiGenGothicCN-Regular.ttf");
+    let f = parse(&data);
+    let mut seen = std::collections::HashMap::new();
+    let (first, second) = f
+        .charmap()
+        .mappings()
+        .filter_map(|(cp, g)| char::from_u32(cp).map(|c| (c, g)))
+        .filter(|&(c, _)| c.is_alphanumeric())
+        .find_map(|(c, g)| seen.insert(g, c).map(|other| (other, c)))
+        .expect("KaiGen maps some characters to a shared glyph");
+    let err = obfuscator(&data)
+        .obfuscate_full(
+            "真好",
+            &format!("{first}{second}"),
+            &plain(true),
+            &mut rng(1),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, ObfuscateError::SharedShadowGlyph(a, b) if a == first && b == second),
+        "{err:?}"
+    );
+    assert!(err.is_client_error());
 }
 
 #[test]

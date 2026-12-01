@@ -12,6 +12,8 @@ pub enum ObfuscateError {
     LengthMismatch,
     #[error("字体中不存在字符: {0}")]
     MissingChar(char),
+    #[error("阴书中的「{0}」和「{1}」在字体中是同一个字形，无法分别显示不同的明文")]
+    SharedShadowGlyph(char, char),
     #[error("去重后的字符数超出上限({0})")]
     TooManyChars(usize),
     #[error("字体读取错误: {0}")]
@@ -35,6 +37,7 @@ impl ObfuscateError {
                 | Self::SameText
                 | Self::LengthMismatch
                 | Self::MissingChar(_)
+                | Self::SharedShadowGlyph(..)
                 | Self::TooManyChars(_)
         )
     }

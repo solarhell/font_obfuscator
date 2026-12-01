@@ -130,29 +130,47 @@ fn unusable_base_fonts_are_rejected_at_load() {
     assert!(Obfuscator::new(builder.build(), FontConfig::default()).is_err());
 }
 
-/// A small valid font whose cmap is replaced by `mappings`.
-fn with_cmap(mappings: &[(char, u32)]) -> Vec<u8> {
-    use skrifa::raw::types::{GlyphId, Tag};
-    use skrifa::raw::{FontRef, TableProvider};
+/// A small valid font (3 glyphs) with one table replaced by raw bytes.
+fn with_table(tag: [u8; 4], bytes: Vec<u8>) -> Vec<u8> {
+    use skrifa::raw::FontRef;
+    use skrifa::raw::types::Tag;
     let base = obfuscator(&font("KaiGenGothicCN-Regular.ttf"))
         .obfuscate("真好", "假的", &plain(true), &mut rng(1))
         .unwrap()
         .ttf;
     let src = FontRef::new(&base).unwrap();
-    assert_eq!(src.maxp().unwrap().num_glyphs(), 3);
+    let mut builder = write_fonts::FontBuilder::new();
+    builder.add_raw(Tag::new(&tag), bytes);
+    for record in src.table_directory().table_records() {
+        if record.tag() != Tag::new(&tag) {
+            let data = src.table_data(record.tag()).unwrap();
+            builder.add_raw(record.tag(), data.as_bytes().to_vec());
+        }
+    }
+    builder.build()
+}
+
+/// A small valid font whose cmap is replaced by `mappings`.
+fn with_cmap(mappings: &[(char, u32)]) -> Vec<u8> {
+    use skrifa::raw::types::GlyphId;
     let cmap = write_fonts::tables::cmap::Cmap::from_mappings(
         mappings.iter().map(|&(c, g)| (c, GlyphId::new(g))),
     )
     .unwrap();
-    let mut builder = write_fonts::FontBuilder::new();
-    builder.add_table(&cmap).unwrap();
-    for record in src.table_directory().table_records() {
-        let tag = record.tag();
-        if tag != Tag::new(b"cmap") {
-            builder.add_raw(tag, src.table_data(tag).unwrap().as_bytes().to_vec());
-        }
+    with_table(*b"cmap", write_fonts::dump_table(&cmap).unwrap())
+}
+
+#[test]
+fn fonts_with_a_damaged_table_are_rejected_at_load() {
+    assert!(Obfuscator::new(with_table(*b"cmap", Vec::new()), FontConfig::default()).is_err());
+    for tag in [*b"OS/2", *b"post", *b"name", *b"hhea"] {
+        let data = with_table(tag, vec![0]);
+        assert!(
+            Obfuscator::new(data, FontConfig::default()).is_err(),
+            "damaged {} accepted",
+            String::from_utf8_lossy(&tag)
+        );
     }
-    builder.build()
 }
 
 #[test]
