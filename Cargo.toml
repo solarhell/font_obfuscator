@@ -4,33 +4,36 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 
+# 带 features 等额外字段的依赖用 [dependencies.<name>] 子表书写：
+# 多行内联表（TOML 1.1 语法）会让 dependabot 的 cargo 更新器报
+# "Expected content to change" 而整次更新失败。
 [dependencies]
 axum = "0.8.9"
 base64 = "0.23.1"
 kurbo = "0.13"
 rand = "0.10.1"
-serde = {
-    version = "1.0.228",
-    features = ["derive"],
-}
 serde_json = "1.0.149"
 skrifa = "0.50"
 thiserror = "2.0.18"
-tokio = {
-    version = "1.52.3",
-    features = ["full"],
-}
-tower-http = {
-    version = "0.6.10",
-    features = ["cors"],
-}
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
-ttf2woff2 = {
-    version = "0.11.1",
-    default-features = false,
-}
 write-fonts = "0.56.0"
+
+[dependencies.serde]
+version = "1.0.228"
+features = ["derive"]
+
+[dependencies.tokio]
+version = "1.52.3"
+features = ["full"]
+
+[dependencies.tower-http]
+version = "0.6.10"
+features = ["cors"]
+
+[dependencies.ttf2woff2]
+version = "0.11.1"
+default-features = false
 
 [dev-dependencies]
 http-body-util = "0.1"
