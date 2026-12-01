@@ -8,9 +8,10 @@ use read_fonts::tables::loca::Loca;
 use read_fonts::types::GlyphId;
 use read_fonts::{FontRef, TableProvider};
 use write_fonts::FontBuilder;
+use write_fonts::from_obj::ToOwnedTable;
 use write_fonts::tables::cmap::Cmap as WriteCmap;
 use write_fonts::tables::glyf::{
-    Contour, GlyfLocaBuilder, Glyph as WriteGlyph, SimpleGlyph as WriteSimpleGlyph,
+    GlyfLocaBuilder, Glyph as WriteGlyph, SimpleGlyph as WriteSimpleGlyph,
 };
 use write_fonts::tables::head::Head as WriteHead;
 use write_fonts::tables::hhea::Hhea as WriteHhea;
@@ -52,36 +53,6 @@ fn cmap_lookup(cmap: &Cmap, codepoint: u32) -> Option<GlyphId> {
         let subtable = record.subtable(cmap.offset_data()).ok()?;
         subtable.map_codepoint(codepoint)
     })
-}
-
-/// Convert a read-fonts `SimpleGlyph` to a write-fonts `SimpleGlyph`
-fn convert_simple_glyph(g: &read_fonts::tables::glyf::SimpleGlyph) -> WriteSimpleGlyph {
-    let mut contours = Vec::new();
-    let end_pts: Vec<u16> = g
-        .end_pts_of_contours()
-        .iter()
-        .map(font_types::BigEndian::get)
-        .collect();
-    let points: Vec<read_fonts::tables::glyf::CurvePoint> = g.points().collect();
-    let mut start = 0usize;
-    for &end in &end_pts {
-        let end_idx = end as usize + 1;
-        let contour_points: Vec<read_fonts::tables::glyf::CurvePoint> =
-            points[start..end_idx].to_vec();
-        contours.push(Contour::from(contour_points));
-        start = end_idx;
-    }
-    let instructions = g.instructions().to_vec();
-    WriteSimpleGlyph {
-        bbox: write_fonts::tables::glyf::Bbox {
-            x_min: g.x_min(),
-            y_min: g.y_min(),
-            x_max: g.x_max(),
-            y_max: g.y_max(),
-        },
-        contours,
-        instructions,
-    }
 }
 
 #[derive(Debug)]
@@ -314,7 +285,7 @@ pub fn obfuscate_plus(
 fn read_glyph_from_table(glyf: &Glyf, loca: &Loca, glyph_id: GlyphId) -> Option<WriteGlyph> {
     let glyph = loca.get_glyf(glyph_id, glyf).ok()??;
     match glyph {
-        ReadGlyph::Simple(ref simple) => Some(WriteGlyph::Simple(convert_simple_glyph(simple))),
+        ReadGlyph::Simple(ref simple) => Some(WriteGlyph::Simple(simple.to_owned_table())),
         ReadGlyph::Composite(_) => {
             // Most CJK characters are simple glyphs.
             // Composite glyphs would need glyph ID remapping.
