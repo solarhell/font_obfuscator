@@ -7,9 +7,9 @@
 //! units, which is independent of how the source stored the glyph.
 
 use kurbo::{BezPath, PathEl};
-use read_fonts::types::GlyphId;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlineGlyphCollection, OutlinePen};
+use skrifa::raw::types::GlyphId;
 use write_fonts::tables::glyf::{Bbox, SimpleGlyph};
 
 use crate::core::ObfuscateError;
@@ -123,8 +123,8 @@ pub fn glyph_point_stats(glyph: &SimpleGlyph) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use read_fonts::{FontRef, TableProvider};
     use skrifa::MetadataProvider;
+    use skrifa::raw::{FontRef, TableProvider};
 
     fn font(name: &str) -> Vec<u8> {
         std::fs::read(format!("base-font/{name}")).unwrap()
@@ -157,7 +157,7 @@ mod tests {
         let loca = font.loca(None).unwrap();
         assert!(matches!(
             loca.get_glyf(gid, &font.glyf().unwrap()),
-            Ok(Some(read_fonts::tables::glyf::Glyph::Composite(_)))
+            Ok(Some(skrifa::raw::tables::glyf::Glyph::Composite(_)))
         ));
         let glyph = to_simple_glyph(&glyph_path(&font.outline_glyphs(), gid).unwrap()).unwrap();
         assert!(glyph.contours.len() >= 2);
@@ -171,7 +171,7 @@ mod tests {
         let path = glyph_path(&font.outline_glyphs(), gid).unwrap();
         let rebuilt = to_simple_glyph(&path).unwrap();
 
-        let Ok(Some(read_fonts::tables::glyf::Glyph::Simple(original))) = font
+        let Ok(Some(skrifa::raw::tables::glyf::Glyph::Simple(original))) = font
             .loca(None)
             .unwrap()
             .get_glyf(gid, &font.glyf().unwrap())

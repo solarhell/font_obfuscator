@@ -7,10 +7,8 @@ rust-version = "1.95"
 [dependencies]
 axum = "0.8.9"
 base64 = "0.23.1"
-font-types = "0.12.7"
 kurbo = "0.13"
 rand = "0.10.1"
-read-fonts = "0.47.0"
 serde = {
     version = "1.0.228",
     features = ["derive"],

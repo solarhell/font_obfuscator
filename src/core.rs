@@ -4,12 +4,12 @@ use std::collections::{HashMap, HashSet};
 
 use rand::Rng;
 use rand::seq::SliceRandom;
-use read_fonts::tables::hmtx::Hmtx;
-use read_fonts::types::GlyphId;
-use read_fonts::{FontRef, TableProvider};
 use skrifa::MetadataProvider;
 use skrifa::charmap::Charmap;
 use skrifa::outline::OutlineGlyphCollection;
+use skrifa::raw::tables::hmtx::Hmtx;
+use skrifa::raw::types::GlyphId;
+use skrifa::raw::{FontRef, TableProvider};
 
 use crate::assemble::{self, GlyphSource, Identity, NewGlyph, OutlineGlyph, Replacement};
 use crate::config::FontConfig;
@@ -48,6 +48,58 @@ pub enum ObfuscateError {
     FontBuild(String),
 }
 
+impl ObfuscateError {
+    /// Whether the request itself is invalid (as opposed to a failure of the
+    /// base font or of font generation, which is a server-side problem).
+    pub fn is_client_error(&self) -> bool {
+        matches!(
+            self,
+            Self::HasWhitespace
+                | Self::HasEmoji
+                | Self::SameText
+                | Self::LengthMismatch
+                | Self::MissingChar(_)
+                | Self::TooManyChars(_)
+        )
+    }
+}
+
+/// Tables every base font needs.
+const REQUIRED_TABLES: [&[u8; 4]; 10] = [
+    b"head", b"hhea", b"hmtx", b"maxp", b"cmap", b"OS/2", b"post", b"name", b"glyf", b"loca",
+];
+
+/// Checks that `font_data` can serve every mode, so a misconfigured base font
+/// is rejected at startup instead of failing every request.
+pub fn validate_base_font(font_data: &[u8]) -> Result<(), ObfuscateError> {
+    let src = Source::new(font_data)?;
+    for tag in REQUIRED_TABLES {
+        if src
+            .font
+            .table_data(skrifa::raw::types::Tag::new(tag))
+            .is_none()
+        {
+            return Err(ObfuscateError::FontRead(format!(
+                "缺少 {} 表",
+                String::from_utf8_lossy(tag)
+            )));
+        }
+    }
+    if src.font.glyf().is_err() || src.font.loca(None).is_err() {
+        return Err(ObfuscateError::UnsupportedOutline);
+    }
+    let Some((_, gid)) = src
+        .charmap
+        .mappings()
+        .find(|&(_, gid)| gid != GlyphId::NOTDEF)
+    else {
+        return Err(ObfuscateError::FontRead("cmap 中没有可用字符".into()));
+    };
+    // Exercise the outline pipeline once (rejects e.g. cubic glyf outlines).
+    src.glyph(gid, false, &mut rand::rng())?;
+    Ok(())
+}
+
 /// Per-request options.
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
@@ -81,15 +133,6 @@ impl FontFiles {
             )
         };
         Ok(Self { ttf, woff2 })
-    }
-
-    /// Format name → base64 data, as returned by the HTTP API.
-    pub fn base64(&self) -> HashMap<String, String> {
-        let mut out = HashMap::from([("ttf".to_string(), crate::utils::base64(&self.ttf))]);
-        if let Some(woff2) = &self.woff2 {
-            out.insert("woff2".into(), crate::utils::base64(woff2));
-        }
-        out
     }
 }
 
@@ -152,7 +195,7 @@ struct Source<'a> {
 
 impl<'a> Source<'a> {
     fn new(data: &'a [u8]) -> Result<Self, ObfuscateError> {
-        let read = |e: read_fonts::ReadError| ObfuscateError::FontRead(e.to_string());
+        let read = |e: skrifa::raw::ReadError| ObfuscateError::FontRead(e.to_string());
         let font = FontRef::new(data).map_err(read)?;
         Ok(Self {
             charmap: font.charmap(),
@@ -366,7 +409,7 @@ mod tests {
     use crate::config::FontConfig;
     use rand::SeedableRng;
     use rand::rngs::StdRng;
-    use read_fonts::tables::cmap::Cmap;
+    use skrifa::raw::tables::cmap::Cmap;
 
     /// Look up a code point in a generated font's cmap.
     fn cmap_lookup(cmap: &Cmap, codepoint: u32) -> Option<GlyphId> {
@@ -1399,7 +1442,7 @@ mod output_tests {
     use kurbo::{BezPath, PathEl, Shape};
     use rand::SeedableRng;
     use rand::rngs::StdRng;
-    use read_fonts::types::Tag;
+    use skrifa::raw::types::Tag;
 
     fn font(name: &str) -> Vec<u8> {
         std::fs::read(format!("base-font/{name}")).unwrap()
@@ -1587,7 +1630,7 @@ mod output_tests {
         let loca = generated.loca(None).unwrap();
         let mut real_max = 0;
         for gid in 0..maxp.num_glyphs() {
-            if let Ok(Some(read_fonts::tables::glyf::Glyph::Simple(g))) =
+            if let Ok(Some(skrifa::raw::tables::glyf::Glyph::Simple(g))) =
                 loca.get_glyf(GlyphId::new(gid.into()), &glyf)
             {
                 real_max = real_max.max(g.num_points());
@@ -1815,6 +1858,65 @@ mod output_tests {
             .map(|r| r.string(name.string_data()).unwrap().to_string())
             .unwrap();
         assert_ne!(family, "Roboto");
+    }
+
+    /// Writes fonts from every mode for representative base fonts into
+    /// `$OTS_SAMPLES_DIR`; CI checks them with OTS, the sanitizer browsers use.
+    #[test]
+    #[ignore = "run explicitly by the CI OTS job"]
+    fn write_ots_samples() {
+        let dir = std::env::var("OTS_SAMPLES_DIR").expect("OTS_SAMPLES_DIR must be set");
+        let dir = std::path::Path::new(&dir);
+        std::fs::create_dir_all(dir).unwrap();
+        let write = |name: &str, files: &FontFiles| {
+            std::fs::write(dir.join(format!("{name}.ttf")), &files.ttf).unwrap();
+            if let Some(woff2) = &files.woff2 {
+                std::fs::write(dir.join(format!("{name}.woff2")), woff2).unwrap();
+            }
+        };
+        // (font, plain, shadow, WOFF2 for keep_all — slow for large fonts)
+        for (file, plain, shadow, full_woff2) in [
+            (
+                "KaiGenGothicCN-Regular.ttf",
+                "真好价格9",
+                "假的元角8",
+                false,
+            ),
+            ("WenQuanYiMicroHei.ttf", "真好你9", "假的我8", true),
+            ("Roboto-Regular.ttf", "éabc9", "xyzw8", true),
+            ("MiSans-Regular.ttf", "真好价格9", "假的元角8", false),
+        ] {
+            let data = font(file);
+            let stem = file.trim_end_matches(".ttf");
+            for harden in [false, true] {
+                let opts = Options {
+                    only_ttf: false,
+                    harden,
+                    max_chars: crate::config::DEFAULT_MAX_CHARS,
+                };
+                let tag = if harden { "hardened" } else { "plain" };
+                let names = FontConfig::default();
+                let r = &mut rng(17);
+                write(
+                    &format!("{stem}.subset.{tag}"),
+                    &obfuscate(plain, shadow, &data, &names, &opts, r).unwrap(),
+                );
+                write(
+                    &format!("{stem}.plus.{tag}"),
+                    &obfuscate_plus(plain, &data, &names, &opts, r)
+                        .unwrap()
+                        .files,
+                );
+                let full_opts = Options {
+                    only_ttf: !full_woff2,
+                    ..opts
+                };
+                write(
+                    &format!("{stem}.full.{tag}"),
+                    &obfuscate_full(plain, shadow, &data, &full_opts, r).unwrap(),
+                );
+            }
+        }
     }
 
     #[test]

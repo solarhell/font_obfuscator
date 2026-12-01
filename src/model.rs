@@ -1,5 +1,9 @@
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+use crate::core::FontFiles;
 
 #[derive(Deserialize)]
 pub struct EncryptRequest {
@@ -53,6 +57,15 @@ pub fn error_response<T: Serialize>(hint: &str) -> CommonResponse<T> {
 #[derive(Serialize)]
 pub struct EncryptResponse {
     pub base64ed: HashMap<String, String>,
+}
+
+/// Format name (`ttf`, `woff2`) → base64 data, as returned by the API.
+pub fn base64ed(files: &FontFiles) -> HashMap<String, String> {
+    let mut out = HashMap::from([("ttf".to_string(), STANDARD.encode(&files.ttf))]);
+    if let Some(woff2) = &files.woff2 {
+        out.insert("woff2".into(), STANDARD.encode(woff2));
+    }
+    out
 }
 
 #[derive(Serialize)]

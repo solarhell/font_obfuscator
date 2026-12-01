@@ -47,6 +47,11 @@ PORT=8080 ./target/release/font_obfuscator
 | `BASE_FONT_PATH` | `base-font/KaiGenGothicCN-Regular.ttf` | 基础字体文件路径 |
 | `MAX_CHARS` | `3000` | 单次请求去重后的最大字符数（加强混淆另受私用区 6400 个码位限制） |
 | `MAX_CONCURRENCY` | CPU 核数 | 同时生成字体的最大任务数（上限 1024），超出的请求排队等待 |
+| `FONT_FAMILY_NAME` | `MyAwesomeFont` | 关闭加固（`harden: false`）时写入字体的字体名 |
+| `FONT_COPYRIGHT` | `Created by solarhell` | 同上，版权信息 |
+| `FONT_VENDOR_URL` | `https://solarhell.com/` | 同上，厂商网址 |
+
+启动时会校验基础字体（能否解析、是否为 TrueType 轮廓、必需的表是否齐全），不可用则直接退出，而不是让每个请求都失败。
 
 ### API
 
@@ -131,6 +136,8 @@ curl -X POST http://127.0.0.1:1323/api/encrypt-plus \
 | `keep_all` | `/api/encrypt` | `false` | 保留原字体全部字符，只替换指定字形 |
 | `harden` | 两者 | `true` | 防指纹加固，见下文；设为 `false` 时字形轮廓与原字体完全一致 |
 
+请求本身不合法（含空格/emoji、长度不一致、字体缺字、超出字符上限等）时返回 HTTP 200，`message` 为 `error`，`hint` 说明原因。服务端故障（字体生成失败等）返回 HTTP 500，`hint` 为 `内部错误`，详情记录在服务日志中。
+
 ### 防指纹加固（`harden`）
 
 基础字体都是公开字体，爬虫可以预先对原字体的每个字形轮廓算哈希，再到混淆字体里逐个查表还原文字。默认开启的加固让每次请求生成的字形在结构和数值上都独一无二，肉眼看不出差别：
@@ -214,6 +221,11 @@ PORT=8080 ./target/release/font_obfuscator
 | `BASE_FONT_PATH` | `base-font/KaiGenGothicCN-Regular.ttf` | Base font file path |
 | `MAX_CHARS` | `3000` | Maximum distinct characters per request (enhanced mode is also capped at the 6400 Private Use Area code points) |
 | `MAX_CONCURRENCY` | CPU cores | Maximum fonts generated at once (at most 1024); further requests wait |
+| `FONT_FAMILY_NAME` | `MyAwesomeFont` | Font name written when hardening is off (`harden: false`) |
+| `FONT_COPYRIGHT` | `Created by solarhell` | Likewise, copyright notice |
+| `FONT_VENDOR_URL` | `https://solarhell.com/` | Likewise, vendor URL |
+
+The base font is checked at startup (parseable, TrueType outlines, required tables present); the server refuses to start with an unusable font instead of failing every request.
 
 ### API
 
@@ -302,6 +314,8 @@ Response:
 | `only_ttf` | both | required | When `true`, only TTF is returned (no WOFF2) |
 | `keep_all` | `/api/encrypt` | `false` | Keep every character of the base font and only replace the given glyphs |
 | `harden` | both | `true` | Anti-fingerprinting hardening (see below); with `false` the outlines match the base font exactly |
+
+Invalid requests (spaces/emoji, length mismatch, characters missing from the font, too many characters, …) get HTTP 200 with `message: "error"` and the reason in `hint`. Server-side failures (e.g. font generation) get HTTP 500 with `hint: "内部错误"`; details go to the server log.
 
 ### Anti-Fingerprinting (`harden`)
 

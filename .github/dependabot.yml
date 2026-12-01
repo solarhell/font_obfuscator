@@ -1,15 +1,39 @@
+# 所有依赖更新（含大版本）合并成一个 PR，安全更新单独成组。
+# Rust（cargo）与 GitHub Actions 通过 multi-ecosystem 组合并到同一个 PR。
+# fontations 系列（skrifa、write-fonts 及其依赖的 read-fonts）版本必须配套，
+# 合并成一个 PR 后会一起升级，不会再出现单独升级其中一个导致编译失败的情况。
 version: 2
+
+multi-ecosystem-groups:
+  dependencies:
+    schedule:
+      interval: daily
+      time: "09:00"
+      timezone: Asia/Shanghai
+    labels:
+      - dependencies
+    commit-message:
+      prefix: chore(deps)
+
 updates:
   - package-ecosystem: cargo
-    directory: "/"
-    schedule:
-      interval: daily
-      time: "04:00"
-      timezone: Asia/Shanghai
-    open-pull-requests-limit: 10
+    directory: /
+    patterns: ["*"]
+    multi-ecosystem-group: dependencies
+    labels:
+      - rust
+    groups:
+      security-dependencies:
+        applies-to: security-updates
+        patterns: ["*"]
+
   - package-ecosystem: github-actions
-    directory: "/"
-    schedule:
-      interval: daily
-      time: "04:00"
-      timezone: Asia/Shanghai
+    directory: /
+    patterns: ["*"]
+    multi-ecosystem-group: dependencies
+    labels:
+      - github_actions
+    groups:
+      security-dependencies:
+        applies-to: security-updates
+        patterns: ["*"]

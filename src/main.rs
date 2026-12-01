@@ -22,8 +22,8 @@ use tower_http::cors::CorsLayer;
 use crate::config::AppConfig;
 use crate::core::{ObfuscateError, Options};
 use crate::model::{
-    EncryptPlusRequest, EncryptPlusResponse, EncryptRequest, EncryptResponse, error_response,
-    success_response,
+    EncryptPlusRequest, EncryptPlusResponse, EncryptRequest, EncryptResponse, base64ed,
+    error_response, success_response,
 };
 
 struct AppState {
@@ -57,6 +57,10 @@ async fn main() {
 
     let config = AppConfig::from_env();
     let font_data = load_base_font(&config.base_font_path);
+    if let Err(e) = core::validate_base_font(&font_data) {
+        tracing::error!("基础字体 '{}' 不可用: {e}", config.base_font_path);
+        std::process::exit(1);
+    }
     let addr = format!("{}:{}", config.listen_addr, config.port);
     let state = Arc::new(AppState::new(config, font_data));
 
@@ -124,8 +128,9 @@ async fn index() -> &'static str {
 /// request future is dropped but the job keeps running, and it must keep
 /// counting against the limit until it finishes.
 ///
-/// Obfuscation errors are returned with HTTP 200 and `message: "error"`, as
-/// the API always has; only unexpected failures use HTTP 500.
+/// Invalid requests are answered with HTTP 200 and `message: "error"`, as the
+/// API always has. Server-side failures (base font, font generation, panics)
+/// are logged and answered with HTTP 500.
 async fn run_job<T, F>(state: &AppState, job: F) -> Response
 where
     T: Serialize + Send + 'static,
@@ -139,10 +144,20 @@ where
         job()
     });
     match task.await {
-        Ok(Ok(data)) => Json(success_response(data)).into_response(),
-        Ok(Err(e)) => Json(error_response::<()>(&e.to_string())).into_response(),
+        Ok(result) => job_response(result),
         Err(e) => {
             tracing::error!("字体生成任务失败: {e}");
+            internal_error()
+        }
+    }
+}
+
+fn job_response<T: Serialize>(result: Result<T, ObfuscateError>) -> Response {
+    match result {
+        Ok(data) => Json(success_response(data)).into_response(),
+        Err(e) if e.is_client_error() => Json(error_response::<()>(&e.to_string())).into_response(),
+        Err(e) => {
+            tracing::error!("字体生成失败: {e}");
             internal_error()
         }
     }
@@ -175,7 +190,7 @@ async fn encrypt(State(state): State<Arc<AppState>>, Json(req): Json<EncryptRequ
             )
         }?;
         Ok(EncryptResponse {
-            base64ed: files.base64(),
+            base64ed: base64ed(&files),
         })
     })
     .await
@@ -191,7 +206,7 @@ async fn encrypt_plus(
     run_job(&state, move || {
         let out = core::obfuscate_plus(&req.plaintext, &font, &names, &options, &mut rand::rng())?;
         Ok(EncryptPlusResponse {
-            base64ed: out.files.base64(),
+            base64ed: base64ed(&out.files),
             html_entities: out.html_entities,
         })
     })
@@ -206,17 +221,14 @@ mod tests {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
     use http_body_util::BodyExt;
-    use read_fonts::{FontRef, TableProvider};
+    use skrifa::raw::{FontRef, TableProvider};
     use tower::ServiceExt;
 
     fn app() -> Router {
         let config = AppConfig {
-            port: 0,
-            listen_addr: "127.0.0.1".into(),
-            font: crate::config::FontConfig::default(),
-            base_font_path: "base-font/KaiGenGothicCN-Regular.ttf".into(),
             max_chars: 10,
             max_concurrency: 2,
+            ..AppConfig::default()
         };
         let font = std::fs::read(&config.base_font_path).unwrap();
         router(Arc::new(AppState::new(config, font)))
@@ -335,8 +347,10 @@ mod tests {
 
     #[tokio::test]
     async fn permit_is_held_until_the_job_finishes_even_if_the_request_is_dropped() {
-        let mut config = AppConfig::from_env();
-        config.max_concurrency = 1;
+        let config = AppConfig {
+            max_concurrency: 1,
+            ..AppConfig::default()
+        };
         let state = AppState::new(config, Vec::new());
         let job = || {
             std::thread::sleep(std::time::Duration::from_millis(400));
@@ -349,6 +363,39 @@ mod tests {
         assert_eq!(state.jobs.available_permits(), 0);
         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
         assert_eq!(state.jobs.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn server_side_failures_are_500_and_client_errors_200() {
+        let internal = job_response::<()>(Err(ObfuscateError::FontBuild("boom".into())));
+        assert_eq!(internal.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = internal.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        // Internal details stay in the log.
+        assert_eq!(body["hint"], "内部错误");
+
+        let client = job_response::<()>(Err(ObfuscateError::MissingChar('x')));
+        assert_eq!(client.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn bundled_base_fonts_pass_startup_validation() {
+        for entry in std::fs::read_dir("base-font").unwrap() {
+            let path = entry.unwrap().path();
+            let data = std::fs::read(&path).unwrap();
+            core::validate_base_font(&data).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        }
+    }
+
+    #[test]
+    fn unusable_base_fonts_are_rejected_at_startup() {
+        assert!(core::validate_base_font(b"not a font").is_err());
+        // A font without outlines.
+        let mut builder = write_fonts::FontBuilder::new();
+        builder
+            .add_table(&write_fonts::tables::maxp::Maxp::new(1))
+            .unwrap();
+        assert!(core::validate_base_font(&builder.build()).is_err());
     }
 
     #[tokio::test]
