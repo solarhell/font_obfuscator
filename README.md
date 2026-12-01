@@ -47,7 +47,7 @@ PORT=8080 ./target/release/font_obfuscator
 | `BASE_FONT_PATH` | `base-font/KaiGenGothicCN-Regular.ttf` | 基础字体文件路径 |
 | `MAX_CHARS` | `3000` | 单次请求去重后的最大字符数（加强混淆另受私用区 6400 个码位限制） |
 | `MAX_CONCURRENCY` | CPU 核数 | 同时生成字体的最大任务数（上限 1024），超出的请求排队等待 |
-| `FONT_FAMILY_NAME` | `MyAwesomeFont` | 关闭加固（`harden: false`）时写入字体的字体名 |
+| `FONT_FAMILY_NAME` | `MyAwesomeFont` | 关闭加固（`harden: false`）时写入字体的字体名（所有模式；加固时使用随机名称） |
 | `FONT_COPYRIGHT` | `Created by solarhell` | 同上，版权信息 |
 | `FONT_VENDOR_URL` | `https://solarhell.com/` | 同上，厂商网址 |
 
@@ -156,8 +156,19 @@ curl -X POST http://127.0.0.1:1323/api/encrypt-plus \
 
 - 字形轮廓经 [skrifa](https://github.com/googlefonts/fontations/tree/main/skrifa) 读取：组合字形（如 `é`、文泉驿中大量由部件组成的汉字）会被展开为完整轮廓；可变字体取默认实例。
 - 生成的字体从基础字体继承 `OS/2`、`hhea`、`post` 等全局度量，包围盒、侧边距极值、`maxp` 按新字形重新计算，可通过 [OTS](https://github.com/khaledhosny/ots)（Chrome/Firefox 使用的字体校验器）检查。
-- `keep_all` 模式按字节复制未改动的字形（保留 hinting 与组合字形）；引用了被替换字形的组合字形会先展开，避免连带变形；可变字体的 `gvar` 按字形重建：按字节复制的替换字形在各字重下与其显示的字形一致，重新生成轮廓的字形（加固后的字形、被展开的组合字形）不带变化数据，在各字重下保持默认字重的形状；竖排度量 `vmtx`/`vhea` 同步更新。
+- `keep_all` 模式按字节复制未改动的字形（保留 hinting 与组合字形），但字体名称改为上述配置（或加固时的随机名称）——修改后的字体不沿用原字体名，这也是多数开源字体许可的要求；`fvar`/`STAT`/排版表引用的名称（轴名、实例名等）会保留，其中出现的原字体名同样被替换；引用了被替换字形的组合字形会先展开，避免连带变形；可变字体的 `gvar` 按字形重建：按字节复制的替换字形在各字重下与其显示的字形一致，重新生成轮廓的字形（加固后的字形、被展开的组合字形）不带变化数据，在各字重下保持默认字重的形状；竖排度量 `vmtx`/`vhea` 同步更新。
 - WOFF2 不使用可选的 glyf/loca 变换：变换后的数据在部分字体上会被浏览器的 WOFF2 解码器拒绝，体积比变换版本大约 10%。`keep_all` 生成整套字体的 WOFF2 需要数秒到十余秒（Brotli 最高压缩级别）。
+
+### 作为 Rust 库使用
+
+```rust
+use font_obfuscator::{FontConfig, Obfuscator, Options};
+
+let font = std::fs::read("base-font/KaiGenGothicCN-Regular.ttf")?;
+let obfuscator = Obfuscator::new(font, FontConfig::default())?; // 会校验基础字体
+let files = obfuscator.obfuscate("真好", "假的", &Options::default(), &mut rand::rng())?;
+// files.ttf / files.woff2
+```
 
 ### 前端使用示例
 
@@ -221,7 +232,7 @@ PORT=8080 ./target/release/font_obfuscator
 | `BASE_FONT_PATH` | `base-font/KaiGenGothicCN-Regular.ttf` | Base font file path |
 | `MAX_CHARS` | `3000` | Maximum distinct characters per request (enhanced mode is also capped at the 6400 Private Use Area code points) |
 | `MAX_CONCURRENCY` | CPU cores | Maximum fonts generated at once (at most 1024); further requests wait |
-| `FONT_FAMILY_NAME` | `MyAwesomeFont` | Font name written when hardening is off (`harden: false`) |
+| `FONT_FAMILY_NAME` | `MyAwesomeFont` | Font name written when hardening is off (`harden: false`), in every mode; hardened fonts get a random name |
 | `FONT_COPYRIGHT` | `Created by solarhell` | Likewise, copyright notice |
 | `FONT_VENDOR_URL` | `https://solarhell.com/` | Likewise, vendor URL |
 
@@ -335,8 +346,19 @@ This defeats exact and structural outline matching. It does not defeat rendering
 
 - Outlines are read with [skrifa](https://github.com/googlefonts/fontations/tree/main/skrifa): composite glyphs (e.g. `é`, or the many component-built CJK glyphs in WenQuanYi) are flattened; variable fonts use their default instance.
 - Generated fonts inherit global metrics (`OS/2`, `hhea`, `post`) from the base font; bounding boxes, side-bearing extremes and `maxp` are recomputed from the new glyphs. Output passes [OTS](https://github.com/khaledhosny/ots), the sanitizer used by Chrome and Firefox.
-- `keep_all` copies untouched glyphs byte for byte (hinting and composites stay intact). Composites that use a replaced glyph are flattened first so they keep their shape. For variable fonts `gvar` is rebuilt per glyph: a replaced glyph copied byte for byte varies like the glyph it shows, while rebuilt outlines (hardened glyphs, flattened composites) carry no variation data and keep the default shape at every weight. Vertical metrics (`vmtx`/`vhea`) are updated too.
+- `keep_all` copies untouched glyphs byte for byte (hinting and composites stay intact) but writes its own font names (configured, or random when hardened): a modified font does not keep the original name, as most open font licenses require. Names referenced by `fvar`/`STAT`/layout tables (axis and instance names, …) are kept, with the original family name replaced there too. Composites that use a replaced glyph are flattened first so they keep their shape. For variable fonts `gvar` is rebuilt per glyph: a replaced glyph copied byte for byte varies like the glyph it shows, while rebuilt outlines (hardened glyphs, flattened composites) carry no variation data and keep the default shape at every weight. Vertical metrics (`vmtx`/`vhea`) are updated too.
 - WOFF2 is written without the optional glyf/loca transform, whose output is rejected by the browsers' WOFF2 decoder for some fonts; files are about 10% larger. A full-font WOFF2 in `keep_all` mode takes several seconds (Brotli at maximum quality).
+
+### Using as a Rust Library
+
+```rust
+use font_obfuscator::{FontConfig, Obfuscator, Options};
+
+let font = std::fs::read("base-font/KaiGenGothicCN-Regular.ttf")?;
+let obfuscator = Obfuscator::new(font, FontConfig::default())?; // validates the base font
+let files = obfuscator.obfuscate("真好", "假的", &Options::default(), &mut rand::rng())?;
+// files.ttf / files.woff2
+```
 
 ### Frontend Usage
 

@@ -1,0 +1,336 @@
+//! HTTP API: routes, request handling and the job limit.
+
+use std::sync::Arc;
+
+use axum::{
+    Json, Router,
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use font_obfuscator::{ObfuscateError, Obfuscator, Options};
+use serde::Serialize;
+use tokio::sync::Semaphore;
+use tower_http::cors::CorsLayer;
+
+use crate::config::AppConfig;
+use crate::model::{
+    EncryptPlusRequest, EncryptPlusResponse, EncryptRequest, EncryptResponse, base64ed,
+    error_response, success_response,
+};
+
+pub struct AppState {
+    obfuscator: Obfuscator,
+    max_chars: usize,
+    /// Font generation is CPU-bound; this bounds how many run at once.
+    jobs: Arc<Semaphore>,
+}
+
+impl AppState {
+    pub fn new(obfuscator: Obfuscator, config: &AppConfig) -> Self {
+        Self {
+            obfuscator,
+            max_chars: config.max_chars,
+            jobs: Arc::new(Semaphore::new(config.max_concurrency)),
+        }
+    }
+
+    fn options(&self, only_ttf: bool, harden: bool) -> Options {
+        Options {
+            only_ttf,
+            harden,
+            max_chars: self.max_chars,
+        }
+    }
+}
+
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/", get(index))
+        .route("/api/encrypt", post(encrypt))
+        .route("/api/encrypt-plus", post(encrypt_plus))
+        .layer(CorsLayer::permissive())
+        .with_state(state)
+}
+
+async fn index() -> &'static str {
+    "it works"
+}
+
+/// Runs a font job on the blocking pool, bounded by the job semaphore.
+///
+/// The permit moves into the blocking task: if the client disconnects, the
+/// request future is dropped but the job keeps running, and it must keep
+/// counting against the limit until it finishes.
+///
+/// Invalid requests are answered with HTTP 200 and `message: "error"`, as the
+/// API always has. Server-side failures (base font, font generation, panics)
+/// are logged and answered with HTTP 500.
+async fn run_job<T, F>(jobs: &Arc<Semaphore>, job: F) -> Response
+where
+    T: Serialize + Send + 'static,
+    F: FnOnce() -> Result<T, ObfuscateError> + Send + 'static,
+{
+    let Ok(permit) = Arc::clone(jobs).acquire_owned().await else {
+        return internal_error();
+    };
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        job()
+    });
+    match task.await {
+        Ok(result) => job_response(result),
+        Err(e) => {
+            tracing::error!("字体生成任务失败: {e}");
+            internal_error()
+        }
+    }
+}
+
+fn job_response<T: Serialize>(result: Result<T, ObfuscateError>) -> Response {
+    match result {
+        Ok(data) => Json(success_response(data)).into_response(),
+        Err(e) if e.is_client_error() => Json(error_response::<()>(&e.to_string())).into_response(),
+        Err(e) => {
+            tracing::error!("字体生成失败: {e}");
+            internal_error()
+        }
+    }
+}
+
+fn internal_error() -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(error_response::<()>("内部错误")),
+    )
+        .into_response()
+}
+
+async fn encrypt(State(state): State<Arc<AppState>>, Json(req): Json<EncryptRequest>) -> Response {
+    let options = state.options(req.only_ttf, req.harden);
+    let obfuscator = state.obfuscator.clone();
+    run_job(&state.jobs, move || {
+        let mut rng = rand::rng();
+        let files = if req.keep_all {
+            obfuscator.obfuscate_full(&req.plaintext, &req.shadowtext, &options, &mut rng)
+        } else {
+            obfuscator.obfuscate(&req.plaintext, &req.shadowtext, &options, &mut rng)
+        }?;
+        Ok(EncryptResponse {
+            base64ed: base64ed(&files),
+        })
+    })
+    .await
+}
+
+async fn encrypt_plus(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<EncryptPlusRequest>,
+) -> Response {
+    let options = state.options(req.only_ttf, req.harden);
+    let obfuscator = state.obfuscator.clone();
+    run_job(&state.jobs, move || {
+        let out = obfuscator.obfuscate_plus(&req.plaintext, &options, &mut rand::rng())?;
+        Ok(EncryptPlusResponse {
+            base64ed: base64ed(&out.files),
+            html_entities: out.html_entities,
+        })
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    use http_body_util::BodyExt;
+    use skrifa::raw::{FontRef, TableProvider};
+    use tower::ServiceExt;
+
+    fn state(config: &AppConfig) -> AppState {
+        let font = std::fs::read(&config.base_font_path).unwrap();
+        AppState::new(Obfuscator::new(font, config.font.clone()).unwrap(), config)
+    }
+
+    fn app() -> Router {
+        let config = AppConfig {
+            max_chars: 10,
+            max_concurrency: 2,
+            ..AppConfig::default()
+        };
+        router(Arc::new(state(&config)))
+    }
+
+    async fn post_json(path: &str, body: &str) -> (StatusCode, serde_json::Value) {
+        let resp = app()
+            .oneshot(
+                Request::post(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    fn decode(v: &serde_json::Value) -> Vec<u8> {
+        STANDARD.decode(v.as_str().unwrap()).unwrap()
+    }
+
+    fn family_name(ttf: &[u8]) -> String {
+        let font = FontRef::new(ttf).unwrap();
+        let name = font.name().unwrap();
+        name.name_record()
+            .iter()
+            .find(|r| r.name_id().to_u16() == 1)
+            .map(|r| r.string(name.string_data()).unwrap().to_string())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn index_works() {
+        let resp = app()
+            .oneshot(Request::get("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], b"it works");
+    }
+
+    #[tokio::test]
+    async fn encrypt_returns_ttf_and_woff2() {
+        let (status, body) = post_json(
+            "/api/encrypt",
+            r#"{"plaintext":"真好","shadowtext":"假的","only_ttf":false}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["message"], "success");
+        let ttf = decode(&body["response"]["base64ed"]["ttf"]);
+        assert!(FontRef::new(&ttf).is_ok());
+        assert_eq!(
+            &decode(&body["response"]["base64ed"]["woff2"])[..4],
+            b"wOF2"
+        );
+    }
+
+    #[tokio::test]
+    async fn encrypt_hardens_by_default() {
+        let req = r#"{"plaintext":"真","shadowtext":"假","only_ttf":true}"#;
+        let (_, body) = post_json("/api/encrypt", req).await;
+        let name = family_name(&decode(&body["response"]["base64ed"]["ttf"]));
+        assert_ne!(name, "MyAwesomeFont");
+
+        let req = r#"{"plaintext":"真","shadowtext":"假","only_ttf":true,"harden":false}"#;
+        let (_, body) = post_json("/api/encrypt", req).await;
+        let name = family_name(&decode(&body["response"]["base64ed"]["ttf"]));
+        assert_eq!(name, "MyAwesomeFont");
+    }
+
+    #[tokio::test]
+    async fn encrypt_reports_validation_errors_in_body() {
+        let (status, body) = post_json(
+            "/api/encrypt",
+            r#"{"plaintext":"a b","shadowtext":"cde","only_ttf":true}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["message"], "error");
+        assert_eq!(body["hint"], "明文或阴书不允许含有空格");
+        assert!(body["response"].is_null());
+    }
+
+    #[tokio::test]
+    async fn encrypt_plus_enforces_char_limit() {
+        let (_, body) = post_json(
+            "/api/encrypt-plus",
+            r#"{"plaintext":"abcdefghijkl","only_ttf":true}"#,
+        )
+        .await;
+        assert_eq!(body["message"], "error");
+        assert_eq!(body["hint"], "去重后的字符数超出上限(10)");
+    }
+
+    #[tokio::test]
+    async fn encrypt_plus_returns_entities() {
+        let (_, body) = post_json(
+            "/api/encrypt-plus",
+            r#"{"plaintext":"价格98元","only_ttf":true}"#,
+        )
+        .await;
+        assert_eq!(body["message"], "success");
+        let entities = body["response"]["html_entities"].as_object().unwrap();
+        assert_eq!(entities.len(), 5);
+        assert!(
+            entities
+                .values()
+                .all(|v| v.as_str().unwrap().starts_with("&#x"))
+        );
+    }
+
+    #[tokio::test]
+    async fn permit_is_held_until_the_job_finishes_even_if_the_request_is_dropped() {
+        let jobs = Arc::new(Semaphore::new(1));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let job = move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            Ok(())
+        };
+        {
+            let request = run_job(&jobs, job);
+            tokio::pin!(request);
+            // Wait until the job is running on the blocking pool.
+            tokio::select! {
+                _ = &mut request => panic!("job finished before it was released"),
+                started = started_rx => started.unwrap(),
+            }
+            // `request` is dropped here, as when the client disconnects.
+        }
+        assert_eq!(
+            jobs.available_permits(),
+            0,
+            "a running job keeps its permit"
+        );
+
+        release_tx.send(()).unwrap();
+        let permit = tokio::time::timeout(std::time::Duration::from_secs(10), jobs.acquire())
+            .await
+            .expect("permit returned once the job finished");
+        drop(permit);
+    }
+
+    #[tokio::test]
+    async fn server_side_failures_are_500_and_client_errors_200() {
+        let internal = job_response::<()>(Err(ObfuscateError::FontBuild("boom".into())));
+        assert_eq!(internal.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = internal.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        // Internal details stay in the log.
+        assert_eq!(body["hint"], "内部错误");
+
+        let client = job_response::<()>(Err(ObfuscateError::MissingChar('x')));
+        assert_eq!(client.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn keep_all_mode_keeps_every_glyph() {
+        let (_, body) = post_json(
+            "/api/encrypt",
+            r#"{"plaintext":"真","shadowtext":"假","only_ttf":true,"keep_all":true}"#,
+        )
+        .await;
+        let ttf = decode(&body["response"]["base64ed"]["ttf"]);
+        let font = FontRef::new(&ttf).unwrap();
+        assert!(font.maxp().unwrap().num_glyphs() > 40_000);
+    }
+}
