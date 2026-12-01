@@ -7,8 +7,9 @@ version: 2
 multi-ecosystem-groups:
   dependencies:
     schedule:
-      interval: daily
-      time: "09:00"
+      # daily 只在工作日运行，用 cron 让周末也跑
+      interval: cron
+      cronjob: "0 9 * * *"
       timezone: Asia/Shanghai
     labels:
       - dependencies
