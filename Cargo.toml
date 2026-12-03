@@ -28,11 +28,11 @@ version = "1.52.3"
 features = ["full"]
 
 [dependencies.tower-http]
-version = "0.6.10"
+version = "0.7.1"
 features = ["cors"]
 
 [dependencies.ttf2woff2]
-version = "0.11.1"
+version = "0.14.1"
 default-features = false
 
 [dev-dependencies]
